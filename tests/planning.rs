@@ -3247,6 +3247,23 @@ fn a_reversed_layout_is_a_strided_movement_plan() {
 // --- Exposed kernel sources ---------------------------------------------------
 
 #[test]
+fn the_random_header_is_exposed_and_includes_nothing() {
+    use t4a_cuda_kernels::source::CBRNG_HEADER;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let file = std::fs::read_to_string(root.join("cuda/include/t4a/cbrng.cuh")).expect("header");
+    assert_eq!(CBRNG_HEADER, file, "the embedded header must be the file");
+    // The same text must compile under NVRTC, where standard headers are not
+    // guaranteed, and it does not depend on the ABI header.
+    assert!(
+        !CBRNG_HEADER
+            .lines()
+            .any(|l| l.trim_start().starts_with("#include")),
+        "the random header includes nothing"
+    );
+    assert!(!CBRNG_HEADER.contains("t4a/abi.cuh>"));
+}
+
+#[test]
 fn the_exposed_sources_match_the_files() {
     use std::fs;
     use t4a_cuda_kernels::source::{compose, module_of, ABI_HEADER, MODULES};

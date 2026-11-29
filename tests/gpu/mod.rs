@@ -43,21 +43,30 @@ fn cubin(source: &str) -> PathBuf {
     let path = {
         let arch = std::env::var("T4A_CUDA_ARCH").unwrap_or_else(|_| "sm_80".to_string());
         let out = std::env::temp_dir().join(format!(
-            "t4a-cuda-kernels-{}-{source}.cubin",
-            std::process::id()
+            "t4a-cuda-kernels-{}-{}.cubin",
+            std::process::id(),
+            source.replace('/', "_")
         ));
+        // A source named `tests/...` is a test-only translation unit (the random
+        // number instantiations); it is compiled with `--fmad=false`, the option
+        // the design requires of the random number templates.
+        let (file, extra): (PathBuf, &[&str]) = match source.strip_prefix("tests/") {
+            Some(rest) => (repo_root().join("tests").join(rest), &["--fmad=false"]),
+            None => (repo_root().join(format!("cuda/src/{source}.cu")), &[]),
+        };
         let status = Command::new("nvcc")
             .arg("-std=c++17")
             .arg("-cubin")
             .arg(format!("-arch={arch}"))
+            .args(extra)
             .arg("-I")
             .arg(repo_root().join("cuda/include"))
             .arg("-o")
             .arg(&out)
-            .arg(repo_root().join(format!("cuda/src/{source}.cu")))
+            .arg(&file)
             .status()
             .expect("nvcc not found: the GPU tests need the CUDA toolkit");
-        assert!(status.success(), "nvcc failed for cuda/src/{source}.cu");
+        assert!(status.success(), "nvcc failed for {}", file.display());
         out
     };
     cache.insert(source.to_string(), path.clone());

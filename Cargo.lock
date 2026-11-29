@@ -12,6 +12,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "cbrng"
+version = "0.13.0"
+source = "git+https://github.com/tensor4all/tenferro-rs?rev=bbe33d754d8cd6e3f62124f714ecc15e0be79abf#bbe33d754d8cd6e3f62124f714ecc15e0be79abf"
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -125,6 +130,7 @@ dependencies = [
 name = "t4a-cuda-kernels"
 version = "0.4.0"
 dependencies = [
+ "cbrng",
  "cudarc",
  "t4a-metal-runtime",
 ]

@@ -1448,3 +1448,13 @@ so its planner additionally refuses `len > u32::MAX / 2`: the component position
   entry, the fusion entry, and the dynamic-rank `_any` twins: later units, or entries
   whose parameter block needs geometry this revision does not carry (a device-resident
   layout for `_any`, a gather plan for `Gather`).
+
+## Random number header (no ABI revision)
+
+`cuda/include/t4a/cbrng.cuh` (`source::CBRNG_HEADER`, `T4A_CBRNG_REVISION == 1`) is a
+header of device functions and templates, not an entry set: it adds no symbol,
+struct or `Entry` and does not change `T4A_CUDA_ABI_REVISION`. A consumer includes
+it in its own translation unit and instantiates one `__global__` entry per
+(algorithm, operation, dtype), compiling with `--fmad=false`. It is independent of
+`abi.cuh` and includes nothing. The output of an algorithm is frozen: a change in
+output is a new algorithm, not a new revision. See `docs/design/slice-cbrng.md`.

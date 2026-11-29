@@ -1,0 +1,38 @@
+   Compiling t4a-cuda-kernels v0.4.0 (/home/shinaoka/tensor4all/t4a-cuda-kernels-random)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.58s
+     Running tests/gpu_cbrng.rs (target/debug/build/t4a-cuda-kernels/7db4c14c1008a807/out/gpu_cbrng-7db4c14c1008a807)
+
+running 12 tests
+test an_empty_range_writes_nothing_and_every_element_is_written ... ok
+test bits_match_the_reference ... ok
+test block_counter_layout_matches_the_reference ... ok
+test chunked_launches_concatenate_to_one_launch ... ok
+test integers_match_the_reference ... ok
+test pair_draws_match_the_reference ... ok
+test random123_known_answers_on_the_device ... philox4x32-10   ctr [00000000, 00000000, 00000000, 00000000] key [00000000, 00000000] -> device [6627e8d5, e169c58d, bc57ac4c, 9b00dbd8]
+philox4x32-10   ctr [ffffffff, ffffffff, ffffffff, ffffffff] key [ffffffff, ffffffff] -> device [408f276d, 41c83b0e, a20bc7c6, 6d5451fd]
+philox4x32-10   ctr [243f6a88, 85a308d3, 13198a2e, 03707344] key [a4093822, 299f31d0] -> device [d16cfe09, 94fdcceb, 5001e420, 24126ea1]
+threefry2x32-20 ctr [00000000, 00000000] key [00000000, 00000000] -> device [6b200159, 99ba4efe]
+threefry2x32-20 ctr [ffffffff, ffffffff] key [ffffffff, ffffffff] -> device [1cb996fc, bb002be7]
+threefry2x32-20 ctr [243f6a88, 85a308d3] key [13198a2e, 03707344] -> device [c4923a9c, 483df7a0]
+ok
+test raw_blocks_match_the_reference_on_random_inputs ... ok
+test split_and_fold_in_match_the_reference ... philox fold_in(0x0) -> device [c98a0ae9, d2c41b6e]
+philox fold_in(0x1) -> device [98c994ef, dcd7ea47]
+philox fold_in(0x2) -> device [8124df54, 821751d3]
+philox fold_in(0x7) -> device [521f669f, a55197ed]
+philox fold_in(0x80000000) -> device [393044b9, 8e7d8ded]
+philox fold_in(0xffffffff) -> device [02bbc21c, 9fac91ad]
+threefry fold_in(0x0) -> device [f624e9c1, d1226ece]
+threefry fold_in(0x1) -> device [c3df9cde, ccd1237c]
+threefry fold_in(0x2) -> device [0fe9bb67, ba2054f4]
+threefry fold_in(0x7) -> device [2a756eaa, b283691b]
+threefry fold_in(0x80000000) -> device [738977a3, 8750db32]
+threefry fold_in(0xffffffff) -> device [00e7e493, e7422c77]
+ok
+test the_header_compiles_under_nvrtc ... ok
+test the_result_is_independent_of_the_launch_configuration ... ok
+test uniform_matches_the_reference_bit_for_bit ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.40s
+

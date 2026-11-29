@@ -39,6 +39,15 @@ pub mod source {
     /// The shared ABI header, included by every translation unit.
     pub const ABI_HEADER: &str = include_str!("../cuda/include/t4a/abi.cuh");
 
+    /// The counter-based random number header (`cuda/include/t4a/cbrng.cuh`): the
+    /// Philox4x32-10 and Threefry2x32-20 block functions and the operation templates
+    /// built on them. It is a header of templates, not a translation unit with
+    /// entries: a consumer includes it (prepend it, as [`ABI_HEADER`], to its own
+    /// translation unit that instantiates one `__global__` entry per algorithm,
+    /// operation and dtype) and compiles with `--fmad=false`. It includes nothing, so
+    /// it compiles under NVCC and NVRTC alike; it is independent of [`ABI_HEADER`].
+    pub const CBRNG_HEADER: &str = include_str!("../cuda/include/t4a/cbrng.cuh");
+
     /// One translation unit: the module name and its source text.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Module {

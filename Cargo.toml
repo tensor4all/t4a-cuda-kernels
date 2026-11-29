@@ -30,7 +30,7 @@ default = []
 # Tests that compile the kernel sources with nvcc and run them on a real device.
 # An invoked GPU test on a host without a usable device fails; it never silently
 # passes.
-gpu-tests = ["dep:cudarc"]
+gpu-tests = ["dep:cudarc", "dep:cbrng"]
 # Tests that compile the MSL sources with the run-time Metal compiler and run them
 # on an Apple GPU. An invoked Metal test on a host without a device fails; it
 # never silently passes.
@@ -45,6 +45,15 @@ cudarc = { version = "=0.19.8", default-features = false, features = [
     "cuda-12060",
     "nvrtc",
 ], optional = true }
+# The scalar reference of the counter-based generators (tenferro-rs#2714). Used only
+# by tests/gpu_cbrng.rs, which generates on the device and compares the bits with
+# this crate directly instead of keeping a second table of expected values; the
+# reference is dependency-free, so nothing else is pulled in. It is a git
+# dependency because it is not published, pinned to an exact commit; it needs
+# rustc 1.96 (the `gpu-tests` lane only, the default build is unchanged). It is a
+# test-only dependency of one test target, not of this crate's code or ABI, so the
+# "no tenferro dependency" boundary of the library is intact.
+cbrng = { git = "https://github.com/tensor4all/tenferro-rs", rev = "bbe33d754d8cd6e3f62124f714ecc15e0be79abf", optional = true }
 # The Metal device lane only. MSL needs a device and a run-time compiler, and this
 # is the run-time-loaded runtime that provides both; it opens Metal with `dlopen`,
 # so nothing is linked at build time and the default build does not use it.
@@ -73,6 +82,11 @@ path = "tests/planning.rs"
 [[test]]
 name = "gpu_reduce_golden"
 path = "tests/gpu_reduce_golden.rs"
+required-features = ["gpu-tests"]
+
+[[test]]
+name = "gpu_cbrng"
+path = "tests/gpu_cbrng.rs"
 required-features = ["gpu-tests"]
 
 [[test]]

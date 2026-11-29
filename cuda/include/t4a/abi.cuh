@@ -276,7 +276,7 @@ static_assert(__builtin_offsetof(t4a_cuda_layout, offset) == 8, "t4a_cuda_layout
 static_assert(__builtin_offsetof(t4a_cuda_layout, extents) == 16, "t4a_cuda_layout.extents offset");
 #endif
 #if !defined(__CUDACC_RTC__)
-static_assert(__builtin_offsetof(t4a_cuda_layout, strides) == 80, "t4a_cuda_layout.strides offset");
+static_assert(__builtin_offsetof(t4a_cuda_layout, strides) == 216, "t4a_cuda_layout.strides offset");
 #endif
 static_assert(alignof(t4a_cuda_transpose_config) == 4, "t4a_cuda_transpose_config ABI alignment");
 static_assert(sizeof(t4a_cuda_transpose_config) == 16, "t4a_cuda_transpose_config ABI size");

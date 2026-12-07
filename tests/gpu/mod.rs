@@ -227,11 +227,10 @@ pub fn download<T: Copy>(session: &Session, buf: &Buf, count: usize) -> Vec<T> {
     from_bytes(&read_prefix(session, buf, count * std::mem::size_of::<T>()))
 }
 
-/// Size of a [`Slot`] in bytes: ABI revision 17's largest by-value argument is
-/// `CGatherPlan` at 824 B (`CScatterPlan` is 624 B, `CLayout` is 416 B,
-/// `CAxisValues` is 208 B), which outgrew the old 384 B slot on A100 run 10274
-/// (`gpu_gather_scatter` panicked before launch); 1024 leaves headroom over
-/// `CGatherPlan` for future ABI revisions.
+/// Size of a [`Slot`] in bytes: `gpu_gather_scatter` panicked at
+/// `Slot::gather_plan` (824 > 384) on the A100 run 10274; 1024 leaves headroom
+/// over `CGatherPlan` (824 B) for future ABI revisions (`CScatterPlan` is
+/// 624 B, `CLayout` is 416 B, `CAxisValues` is 208 B in ABI revision 17).
 const SLOT_BYTES: usize = 1024;
 
 /// A 16-byte-aligned, 1024-byte launch-argument slot. The driver copies

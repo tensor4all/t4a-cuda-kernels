@@ -133,7 +133,7 @@ and every pull request, on GitHub-hosted runners, never on a GPU.
 | Job | What it proves |
 | --- | --- |
 | `rust` | `cargo fmt --check`, `cargo clippy --all-targets -D warnings`, the host test lane (`cargo test`), and that the device test suites still build (`cargo test --features gpu-tests --no-run` and `--features gpu-tests-metal --no-run`) |
-| `kernel-compile` | every `cuda/src/*.cu` compiles with `nvcc -std=c++17 -cubin -arch=sm_80 -I cuda/include`, using the CUDA 12.6.3 toolkit installed by `Jimver/cuda-toolkit` (installer cached between runs) on `ubuntu-22.04` |
+| `kernel-compile` | every `cuda/src/*.cu` compiles with `nvcc -std=c++17 -cubin -arch=sm_80 -I cuda/include`, and so does `tests/cuda/cbrng_kernels.cu` with `--fmad=false`, using the CUDA 12.6.3 toolkit installed by `Jimver/cuda-toolkit` (installer cached between runs) on `ubuntu-22.04` |
 
 The host test lane is exactly the test set that needs no CUDA: each `tests/gpu_*.rs`
 target declares `required-features = ["gpu-tests"]`, so a default `cargo test` runs

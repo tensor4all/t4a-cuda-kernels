@@ -1,4 +1,4 @@
-# C kernel ABI (revision 15)
+# C kernel ABI (revision 16)
 
 Every entry is an `extern "C" __global__` CUDA function in `cuda/src/`. A caller
 loads the compiled module into its own context, looks the symbol up by the name
@@ -22,7 +22,7 @@ and revision; it is documented at the end of this file under "Metal: the
 
 ## Revision
 
-`T4A_CUDA_ABI_REVISION == 15`. Revision 2 added `t4a_cuda_axis_values` and the
+`T4A_CUDA_ABI_REVISION == 16`. Revision 2 added `t4a_cuda_axis_values` and the
 diagonal, windowing and validation-status entries; revision 3 added the reduction
 entries; revision 4 added gather and additive scatter; revision 5 added the dtype
 conversion entry; revision 6 added the elementwise, comparison and
@@ -45,7 +45,9 @@ exactly those of revision 13, so every partial is bit-identical. No new symbol, 
 struct, and a revision-13 launch (one plane per block) still computes the same partials;
 revision 15 adds the layout-taking elementwise entries (`strided_unary`, `strided_binary`,
 `strided_compare`, `strided_select`), each with a general-path twin, one new operation-tag
-enum (`t4a_cuda_strided_binary_op`) and no new struct (see "Revision 15").
+enum (`t4a_cuda_strided_binary_op`) and no new struct (see "Revision 15");
+revision 16 adds the tiled layout-taking entries `tiled_unary` and `tiled_binary`, with no
+general-path twin, no new struct and no new tag (see "Revision 16").
 **Nothing in revisions 1-10 changed** — the 88 existing symbols, their signatures
 and the nine existing struct layouts are identical. Any
 change to a struct layout, an entry signature, an element type
@@ -918,6 +920,56 @@ Revision 15 also appends two tags to `t4a_cuda_binary` (table above): `ADD = 14`
 scalar (a constant such as `1 + erf(x)` or `var + eps`) then runs through the flat
 kernel with no broadcast layout and no materialized splat.
 
+## Revision 16: tiled layout-taking elementwise entries
+
+`t4a_cuda_strided_unary` / `_binary` give each thread one logical element in
+destination order. When an operand is a transposed view (its stride along the
+destination's unit-stride axis is large), neighbouring threads read addresses one
+row apart, so every lane touches its own memory segment (tenferro-rs#2973: a
+transposed `[1024, 1024]` f64 read ran 2.5-2.9x behind PyTorch on an A100).
+Revision 16 adds a tiled twin of each that stages such an operand through shared
+memory, as `t4a_cuda_tiled_transpose` does for a copy, so the read and the write
+are both coalesced. Nothing in revisions 1-15 changes.
+
+| Symbol | Arguments | Semantics |
+| --- | --- | --- |
+| `t4a_cuda_tiled_unary` | `(void* out, const void* in, t4a_cuda_layout out_layout, t4a_cuda_layout in_layout, int dst_dtype, int src_dtype, int op, int axis_x, int axis_y)` | `t4a_cuda_strided_unary`'s `op` and dtype pairs |
+| `t4a_cuda_tiled_binary` | `(void* out, const void* lhs, const void* rhs, t4a_cuda_layout out_layout, t4a_cuda_layout lhs_layout, t4a_cuda_layout rhs_layout, int dtype, int op, int axis_x, int axis_y, unsigned int* err)` | `t4a_cuda_strided_binary`'s `op` (`t4a_cuda_strided_binary_op`) and dtypes |
+
+- **Operand extents.** Every operand layout has exactly `out_layout`'s extents, as
+  in revision 15; a broadcast axis is stride 0 at the full extent. The kernel decodes
+  tile and batch coordinates through `out_layout`'s extents and multiplies them by
+  each operand's strides, so an operand axis of extent 1 (with any stride) under a
+  larger destination extent reads the wrong elements. `plan_tiled_unary` /
+  `plan_tiled_binary` refuse it (`ShapeMismatch`), like the strided planners.
+- **Tiles.** The domain is `out_layout`'s extents. `axis_x != axis_y` are two axes
+  below the rank; every other axis is a batch axis. The planners refuse an axis at or
+  above the rank (`InvalidAxis`) and `axis_x == axis_y` (`DuplicateAxis`); at the raw
+  entry the latter (including any rank-1 launch) writes every element twice and is
+  caller undefined behaviour. A block owns one 32 x 32 tile
+  of `(axis_x, axis_y)` at one batch coordinate at a time and walks the tiles
+  `y`-tile fastest, then `x`-tile, then batch (the batch coordinate decodes axis 0
+  fastest over the remaining axes), in a grid-stride loop, so no extent meets a
+  grid limit. Lane `threadIdx.x` owns one `x` coordinate of the write.
+- **Staging.** An operand whose stride along `axis_x` is not -1, 0 or 1 is
+  staged: the block first reads its tile with the lanes along `axis_y` into
+  dynamic shared memory (pitch 33), synchronizes, and each lane reads its element
+  back. Every other operand is read directly. Staged operands take consecutive
+  slots of 32 rows at pitch 33 (`32 * 33` elements) of their source dtype in the order `in` / `lhs`, `rhs`. Choosing
+  `axis_y` as the staged operand's unit-stride axis (`select_tile_axes`) makes its
+  read coalesced; any valid pair of axes is correct.
+- **Bit identity.** Each element is computed by the same value function as
+  `t4a_cuda_strided_unary` / `_binary` (and so as the flat entries) from the same
+  operand values, so the output, and the sticky status word of the checked tags, are
+  identical, with the revision-15 exception for a NaN result's sign and payload.
+- **Destination, aliasing, status word, dtypes, capacities.** As revision 15. The
+  aliasing rule is the same: `out` may alias an operand only when their element type
+  and layout are identical, in which case that operand is not staged (it has the
+  destination's stride along `axis_x`) and the thread that writes an element is the
+  thread that read it.
+- **Rank.** At most `T4A_CUDA_MAX_RANK`, by value; there is no `_any` twin (a
+  consumer keeps `strided_*_any` above it).
+
 ## Dynamic rank (revision 9)
 
 Every entry that takes a `t4a_cuda_layout`, `t4a_cuda_axis_values`,
@@ -999,7 +1051,7 @@ Fast/general pairs, per source:
 | `movement.cu` | `fill_zero_view`, `materialize_strided`, `contiguous_to_view`, `strided_to_strided` |
 | `window.cu` | `slice`, `dynamic_slice`, `dynamic_update_slice`, `pad` (the general `pad` takes `edge_low` and `interior` only; `edge_high` is a by-value extent input that the facade folds into `out_layout`) |
 | `diagonal.cu` | `extract_diagonal`, `embed_diagonal_copy`, `tril_view`, `triu_view` |
-| `elementwise.cu` | `combined_strided`, `strided_unary`, `strided_binary`, `strided_compare`, `strided_select` |
+| `elementwise.cu` | `combined_strided`, `strided_unary`, `strided_binary`, `strided_compare`, `strided_select`, `tiled_unary`, `tiled_binary` |
 | `gather_scatter.cu` | `gather`, `scatter_add` |
 | `reduce.cu` | `reduce`, `reduce_partials` |
 | `linalg_aux.cu` | `fill_one`, `matrix_adjoint`, `householder_explicit_v`, `identity_shifted`, `qr_phase`, `qr_apply_phase`, `upper_trapezoidal_violation`, `householder_assemble`, `lu_extract_outputs`, `lu_apply_pivots` |
@@ -1130,6 +1182,7 @@ identical.
 | gather / scatter add / convert | `(ceil(len/256), 1, 1)` | `(256, 1, 1)` | 0 |
 | unary / binary / compare / select / clamp / combined strided | `(ceil(len/256), 1, 1)` | `(256, 1, 1)` | 0 |
 | revision 15 (`strided_unary`, `strided_binary`, `strided_compare`, `strided_select`) | `(ceil(len/256), 1, 1)`, `len = product(out.extents)` | `(256, 1, 1)` | 0 |
+| revision 16 (`tiled_unary`, `tiled_binary`) | `(min(tiles, 2^31-1), 1, 1)`, `tiles = ceil(X/32) * ceil(Y/32) * len/(X*Y)`; no launch (`Launch::EMPTY` grid) when `len == 0`, i.e. `X` or `Y` is 0 | `(32, 8, 1)` | `staged * 32 * 33 * element_size` (source dtype) |
 | revision 7 linalg auxiliaries | `(ceil(domain/256), 1, 1)` | `(256, 1, 1)` | 0 |
 | revision 8 flat entries (`initialize_permutation`, `extract_r`, `swap_columns`) | `(ceil(domain/256), 1, 1)` | `(256, 1, 1)` | 0 |
 | revision 8 plane entries (`column_norms`, `select_pivot`, `reflector`, `apply_reflector`, `prefix_rank`) | `(tasks, 1, 1)` | `(32, 1, 1)` | 0 |
@@ -1161,7 +1214,7 @@ not reshape the metadata into a device upload to avoid that work.
 The Metal entry set is a second ABI beside the CUDA one, and it is not a
 revision of it: Metal kernels are MSL (`kernel void`, `[[buffer(n)]]`), which is
 not CUDA-source compatible, and `T4A_METAL_ABI_REVISION == 2` is independent of
-`T4A_CUDA_ABI_REVISION == 15`. Header:
+`T4A_CUDA_ABI_REVISION == 16`. Header:
 [`metal/include/t4a/abi.msl`](../../metal/include/t4a/abi.msl). A wrong-vendor
 lookup fails by name, as the vendor-prefix rule requires.
 

@@ -1094,3 +1094,292 @@ extern "C" __global__ void t4a_cuda_strided_select_any(
   strided_select_dispatch(out, pred, on_true, on_false, out_layout, pred_layout, true_layout,
                           false_layout, dtype, len);
 }
+
+// --- tiled layout-taking elementwise (revision 16) ---------------------------
+//
+// t4a_cuda_tiled_unary / _binary compute the same elements as
+// t4a_cuda_strided_unary / _binary, with the same value functions, but walk the
+// logical domain in 32 x 32 tiles of two chosen axes so that a transposed
+// operand and the destination are both accessed coalesced (tenferro-rs#2973).
+//
+// `axis_x` is the axis the destination is written along: lane `threadIdx.x`
+// owns one coordinate of it. `axis_y` is the second tile axis. An operand whose
+// stride along `axis_x` is not -1, 0 or 1 is "staged": the block reads its tile
+// with the lanes along `axis_y` into shared memory first, then every lane reads
+// its element back from the transposed position. Every other operand is read
+// directly in the write phase. The remaining axes form the batch; one block
+// decodes its batch coordinate once per tile. A 1-D grid-stride loop over
+// tiles serves any extent, so no grid dimension limit applies.
+//
+// The staging rule depends only on the layouts, so the planner computes the same
+// count to size the dynamic shared memory: staged operands x 32 x 33 elements of
+// the operand dtype. The block is always (32, 8, 1).
+
+#define T4A_TILE 32
+#define T4A_TILE_ROWS 8
+#define T4A_TILE_PITCH (T4A_TILE + 1)
+
+namespace {
+
+__device__ __forceinline__ bool tiled_staged(const t4a_cuda_layout& layout, int axis_x) {
+  const long long stride = layout.strides[axis_x];
+  return stride < -1 || stride > 1;
+}
+
+// The first x and y coordinates of one tile. Tiles are numbered y-tile fastest,
+// then x-tile, then batch: neighbouring blocks stage neighbouring segments of the
+// same rows of a transposed operand, which measured 1.1-2x faster on gfx1150
+// than x-tile-fastest order (destination streaming). The batch coordinate (every axis
+// other than axis_x and axis_y, destination extents) is decoded once per tile
+// into each layout's element offset by tiled_batch_base.
+struct tiled_origin {
+  long long x0;
+  long long y0;
+  long long batch;
+};
+
+__device__ __forceinline__ tiled_origin tiled_split(long long tile, long long tiles_x,
+                                                    long long tiles_y) {
+  tiled_origin origin;
+  origin.y0 = (tile % tiles_y) * T4A_TILE;
+  tile /= tiles_y;
+  origin.x0 = (tile % tiles_x) * T4A_TILE;
+  origin.batch = tile / tiles_x;
+  return origin;
+}
+
+__device__ __forceinline__ long long tiled_batch_base(long long batch,
+                                                      const t4a_cuda_layout& out,
+                                                      const t4a_cuda_layout& layout,
+                                                      int axis_x, int axis_y) {
+  long long base = layout.offset;
+  for (int axis = 0; axis < out.rank; ++axis) {
+    if (axis == axis_x || axis == axis_y) {
+      continue;
+    }
+    const long long extent = out.extents[axis];
+    base += (batch % extent) * layout.strides[axis];
+    batch /= extent;
+  }
+  return base;
+}
+
+// Stage one operand's tile: lanes along y, rows along x.
+template <typename T>
+__device__ __forceinline__ void tiled_stage(T* shared, const T* in, long long base,
+                                            long long sx, long long sy, long long x0,
+                                            long long y0, long long ext_x, long long ext_y) {
+  const int lane = static_cast<int>(threadIdx.x);
+  const long long y = y0 + lane;
+#pragma unroll 4
+  for (int row = static_cast<int>(threadIdx.y); row < T4A_TILE; row += T4A_TILE_ROWS) {
+    const long long x = x0 + row;
+    if (x < ext_x && y < ext_y) {
+      shared[row * T4A_TILE_PITCH + lane] = in[base + x * sx + y * sy];
+    }
+  }
+}
+
+template <typename D, typename S, typename Op>
+__device__ __forceinline__ void tiled_unary_body(void* out_ptr, const void* in_ptr,
+                                                 const t4a_cuda_layout& out_layout,
+                                                 const t4a_cuda_layout& in_layout, int axis_x,
+                                                 int axis_y, Op f) {
+  D* out = static_cast<D*>(out_ptr);
+  const S* in = static_cast<const S*>(in_ptr);
+  extern __shared__ __align__(16) unsigned char t4a_cuda_tiled_shared[];
+  S* shared = reinterpret_cast<S*>(t4a_cuda_tiled_shared);
+  const long long ext_x = out_layout.extents[axis_x];
+  const long long ext_y = out_layout.extents[axis_y];
+  long long len = 1;
+  for (int axis = 0; axis < out_layout.rank; ++axis) {
+    len *= out_layout.extents[axis];
+  }
+  if (len == 0) {
+    return;
+  }
+  const long long tiles_x = (ext_x + T4A_TILE - 1) / T4A_TILE;
+  const long long tiles_y = (ext_y + T4A_TILE - 1) / T4A_TILE;
+  const long long tiles = tiles_x * tiles_y * (len / (ext_x * ext_y));
+  const bool staged = tiled_staged(in_layout, axis_x);
+  const long long osx = out_layout.strides[axis_x];
+  const long long osy = out_layout.strides[axis_y];
+  const long long isx = in_layout.strides[axis_x];
+  const long long isy = in_layout.strides[axis_y];
+  const int lane = static_cast<int>(threadIdx.x);
+  for (long long tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+    const tiled_origin origin = tiled_split(tile, tiles_x, tiles_y);
+    long long bases[2];
+    bases[0] = tiled_batch_base(origin.batch, out_layout, out_layout, axis_x, axis_y);
+    bases[1] = tiled_batch_base(origin.batch, out_layout, in_layout, axis_x, axis_y);
+    if (staged) {
+      tiled_stage(shared, in, bases[1], isx, isy, origin.x0, origin.y0, ext_x, ext_y);
+      __syncthreads();
+    }
+    const long long x = origin.x0 + lane;
+    // Not unrolled: f32 neg on a 1024^2 transpose measured 237 us with
+    // `#pragma unroll 4` here and 192 us without (gfx1150); f64 within noise.
+#pragma unroll 1
+    for (int row = static_cast<int>(threadIdx.y); row < T4A_TILE; row += T4A_TILE_ROWS) {
+      const long long y = origin.y0 + row;
+      if (x < ext_x && y < ext_y) {
+        const S value =
+            staged ? shared[lane * T4A_TILE_PITCH + row] : in[bases[1] + x * isx + y * isy];
+        out[bases[0] + x * osx + y * osy] = f(value);
+      }
+    }
+    if (staged) {
+      __syncthreads();
+    }
+  }
+}
+
+template <typename T, typename Op>
+__device__ __forceinline__ void tiled_binary_body(void* out_ptr, const void* lhs_ptr,
+                                                  const void* rhs_ptr,
+                                                  const t4a_cuda_layout& out_layout,
+                                                  const t4a_cuda_layout& lhs_layout,
+                                                  const t4a_cuda_layout& rhs_layout, int axis_x,
+                                                  int axis_y, Op f) {
+  T* out = static_cast<T*>(out_ptr);
+  const T* lhs = static_cast<const T*>(lhs_ptr);
+  const T* rhs = static_cast<const T*>(rhs_ptr);
+  const long long ext_x = out_layout.extents[axis_x];
+  const long long ext_y = out_layout.extents[axis_y];
+  long long len = 1;
+  for (int axis = 0; axis < out_layout.rank; ++axis) {
+    len *= out_layout.extents[axis];
+  }
+  if (len == 0) {
+    return;
+  }
+  const long long tiles_x = (ext_x + T4A_TILE - 1) / T4A_TILE;
+  const long long tiles_y = (ext_y + T4A_TILE - 1) / T4A_TILE;
+  const long long tiles = tiles_x * tiles_y * (len / (ext_x * ext_y));
+  const bool lhs_staged = tiled_staged(lhs_layout, axis_x);
+  const bool rhs_staged = tiled_staged(rhs_layout, axis_x);
+  // Staged operands take consecutive slots in the order lhs, rhs.
+  extern __shared__ __align__(16) unsigned char t4a_cuda_tiled_shared[];
+  T* lhs_shared = reinterpret_cast<T*>(t4a_cuda_tiled_shared);
+  T* rhs_shared = lhs_shared + (lhs_staged ? T4A_TILE * T4A_TILE_PITCH : 0);
+  const long long osx = out_layout.strides[axis_x];
+  const long long osy = out_layout.strides[axis_y];
+  const long long lsx = lhs_layout.strides[axis_x];
+  const long long lsy = lhs_layout.strides[axis_y];
+  const long long rsx = rhs_layout.strides[axis_x];
+  const long long rsy = rhs_layout.strides[axis_y];
+  const int lane = static_cast<int>(threadIdx.x);
+  for (long long tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+    const tiled_origin origin = tiled_split(tile, tiles_x, tiles_y);
+    long long bases[3];
+    bases[0] = tiled_batch_base(origin.batch, out_layout, out_layout, axis_x, axis_y);
+    bases[1] = tiled_batch_base(origin.batch, out_layout, lhs_layout, axis_x, axis_y);
+    bases[2] = tiled_batch_base(origin.batch, out_layout, rhs_layout, axis_x, axis_y);
+    if (lhs_staged) {
+      tiled_stage(lhs_shared, lhs, bases[1], lsx, lsy, origin.x0, origin.y0, ext_x, ext_y);
+    }
+    if (rhs_staged) {
+      tiled_stage(rhs_shared, rhs, bases[2], rsx, rsy, origin.x0, origin.y0, ext_x, ext_y);
+    }
+    if (lhs_staged || rhs_staged) {
+      __syncthreads();
+    }
+    const long long x = origin.x0 + lane;
+#pragma unroll 4
+    for (int row = static_cast<int>(threadIdx.y); row < T4A_TILE; row += T4A_TILE_ROWS) {
+      const long long y = origin.y0 + row;
+      if (x < ext_x && y < ext_y) {
+        const T a = lhs_staged ? lhs_shared[lane * T4A_TILE_PITCH + row]
+                               : lhs[bases[1] + x * lsx + y * lsy];
+        const T b = rhs_staged ? rhs_shared[lane * T4A_TILE_PITCH + row]
+                               : rhs[bases[2] + x * rsx + y * rsy];
+        out[bases[0] + x * osx + y * osy] = f(a, b);
+      }
+    }
+    if (lhs_staged || rhs_staged) {
+      __syncthreads();
+    }
+  }
+}
+
+}  // namespace
+
+// Every (dst, src) pair and op tag t4a_cuda_strided_unary serves, through the same
+// value functions; an unknown pair performs no work.
+// The block is (T4A_TILE, T4A_TILE_ROWS, 1) = 256 threads.
+extern "C" __global__ void __launch_bounds__(256) t4a_cuda_tiled_unary(
+    void* out, const void* in, t4a_cuda_layout out_layout, t4a_cuda_layout in_layout,
+    int dst_dtype, int src_dtype, int op, int axis_x, int axis_y) {
+  if (dst_dtype == T4A_CUDA_F32 && src_dtype == T4A_CUDA_F32) {
+    tiled_unary_body<float, float>(out, in, out_layout, in_layout, axis_x, axis_y,
+                                   [op](float x) { return unary_float<float>(op, x); });
+  } else if (dst_dtype == T4A_CUDA_F64 && src_dtype == T4A_CUDA_F64) {
+    tiled_unary_body<double, double>(out, in, out_layout, in_layout, axis_x, axis_y,
+                                     [op](double x) { return unary_float<double>(op, x); });
+  } else if (dst_dtype == T4A_CUDA_I32 && src_dtype == T4A_CUDA_I32) {
+    tiled_unary_body<int, int>(out, in, out_layout, in_layout, axis_x, axis_y,
+                               [op](int x) { return unary_int<int>(op, x); });
+  } else if (dst_dtype == T4A_CUDA_I64 && src_dtype == T4A_CUDA_I64) {
+    tiled_unary_body<long long, long long>(
+        out, in, out_layout, in_layout, axis_x, axis_y,
+        [op](long long x) { return unary_int<long long>(op, x); });
+  } else if (dst_dtype == T4A_CUDA_C32 && src_dtype == T4A_CUDA_C32) {
+    tiled_unary_body<t4a_cuda_c32, t4a_cuda_c32>(
+        out, in, out_layout, in_layout, axis_x, axis_y,
+        [op](t4a_cuda_c32 x) { return unary_complex<t4a_cuda_c32, float>(op, x); });
+  } else if (dst_dtype == T4A_CUDA_C64 && src_dtype == T4A_CUDA_C64) {
+    tiled_unary_body<t4a_cuda_c64, t4a_cuda_c64>(
+        out, in, out_layout, in_layout, axis_x, axis_y,
+        [op](t4a_cuda_c64 x) { return unary_complex<t4a_cuda_c64, double>(op, x); });
+  } else if (dst_dtype == T4A_CUDA_F32 && src_dtype == T4A_CUDA_C32) {
+    tiled_unary_body<float, t4a_cuda_c32>(
+        out, in, out_layout, in_layout, axis_x, axis_y,
+        [](t4a_cuda_c32 x) { return t4a_cuda_abs_complex(x); });
+  } else if (dst_dtype == T4A_CUDA_F64 && src_dtype == T4A_CUDA_C64) {
+    tiled_unary_body<double, t4a_cuda_c64>(
+        out, in, out_layout, in_layout, axis_x, axis_y,
+        [](t4a_cuda_c64 x) { return t4a_cuda_abs_complex(x); });
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256) t4a_cuda_tiled_binary(
+    void* out, const void* lhs, const void* rhs, t4a_cuda_layout out_layout,
+    t4a_cuda_layout lhs_layout, t4a_cuda_layout rhs_layout, int dtype, int op, int axis_x,
+    int axis_y, unsigned int* err) {
+  switch (dtype) {
+    case T4A_CUDA_F32:
+      tiled_binary_body<float>(out, lhs, rhs, out_layout, lhs_layout, rhs_layout, axis_x, axis_y,
+                               [op](float l, float r) { return strided_binary_float<float>(op, l, r); });
+      break;
+    case T4A_CUDA_F64:
+      tiled_binary_body<double>(
+          out, lhs, rhs, out_layout, lhs_layout, rhs_layout, axis_x, axis_y,
+          [op](double l, double r) { return strided_binary_float<double>(op, l, r); });
+      break;
+    case T4A_CUDA_I32:
+      tiled_binary_body<int>(out, lhs, rhs, out_layout, lhs_layout, rhs_layout, axis_x, axis_y,
+                             [op, err](int x, int y) { return strided_binary_int<int>(op, x, y, err); });
+      break;
+    case T4A_CUDA_I64:
+      tiled_binary_body<long long>(
+          out, lhs, rhs, out_layout, lhs_layout, rhs_layout, axis_x, axis_y,
+          [op, err](long long x, long long y) { return strided_binary_int<long long>(op, x, y, err); });
+      break;
+    case T4A_CUDA_C32:
+      tiled_binary_body<t4a_cuda_c32>(
+          out, lhs, rhs, out_layout, lhs_layout, rhs_layout, axis_x, axis_y,
+          [op](t4a_cuda_c32 l, t4a_cuda_c32 r) { return strided_binary_complex(op, l, r); });
+      break;
+    case T4A_CUDA_C64:
+      tiled_binary_body<t4a_cuda_c64>(
+          out, lhs, rhs, out_layout, lhs_layout, rhs_layout, axis_x, axis_y,
+          [op](t4a_cuda_c64 l, t4a_cuda_c64 r) { return strided_binary_complex(op, l, r); });
+      break;
+    default:
+      break;
+  }
+}
+
+#undef T4A_TILE_PITCH
+#undef T4A_TILE_ROWS
+#undef T4A_TILE

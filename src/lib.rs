@@ -145,7 +145,7 @@ pub mod source {
 /// device memory, selected through [`RankVariant`].
 pub const MAX_RANK: usize = 8;
 /// Version of the C ABI described by this crate.
-pub const ABI_REVISION: u32 = 15;
+pub const ABI_REVISION: u32 = 16;
 /// Threads per block for the flat (element-wise) entries.
 pub const FLAT_BLOCK: u32 = 256;
 /// Lanes per block for the plane-reduction entries: one 32-lane plane per block.
@@ -590,10 +590,12 @@ pub enum Entry {
     StridedBinary,
     StridedCompare,
     StridedSelect,
+    TiledUnary,
+    TiledBinary,
 }
 
 impl Entry {
-    pub const ALL: [Entry; 62] = [
+    pub const ALL: [Entry; 64] = [
         Entry::FillZero,
         Entry::FillZeroView,
         Entry::CopyExact,
@@ -656,6 +658,8 @@ impl Entry {
         Entry::StridedBinary,
         Entry::StridedCompare,
         Entry::StridedSelect,
+        Entry::TiledUnary,
+        Entry::TiledBinary,
     ];
 
     /// Exported CUDA symbol; equal to the name documented in the ABI.
@@ -723,6 +727,8 @@ impl Entry {
             Entry::StridedBinary => "t4a_cuda_strided_binary",
             Entry::StridedCompare => "t4a_cuda_strided_compare",
             Entry::StridedSelect => "t4a_cuda_strided_select",
+            Entry::TiledUnary => "t4a_cuda_tiled_unary",
+            Entry::TiledBinary => "t4a_cuda_tiled_binary",
         }
     }
 
@@ -759,6 +765,8 @@ impl Entry {
             | Entry::CombinedStrided
             | Entry::StridedUnary
             | Entry::StridedBinary
+            | Entry::TiledUnary
+            | Entry::TiledBinary
             | Entry::MatrixAdjoint
             | Entry::HouseholderExplicitV
             | Entry::IdentityShifted
@@ -2295,6 +2303,182 @@ pub fn plan_strided_select<'a>(
     on_true.check_span(true_len, dtype.size())?;
     on_false.check_span(false_len, dtype.size())?;
     Ok(flat_launch(out.element_count()?)?.with_variant(&[out, pred, on_true, on_false], &[]))
+}
+
+// --- revision 16: tiled layout-taking elementwise ----------------------------
+
+/// Edge of the square tile of [`Entry::TiledUnary`] and [`Entry::TiledBinary`].
+pub const ELEMENTWISE_TILE: u32 = 32;
+/// Rows of the `(ELEMENTWISE_TILE, ELEMENTWISE_TILE_ROWS, 1)` block of the tiled
+/// elementwise entries; each thread serves `ELEMENTWISE_TILE / ELEMENTWISE_TILE_ROWS`
+/// elements of a tile.
+pub const ELEMENTWISE_TILE_ROWS: u32 = 8;
+/// Smallest extent of either tile axis for which [`select_tile_axes`] picks the
+/// tiled entries; below it most lanes of a 32-wide tile edge would idle.
+pub const TILED_MIN_EXTENT: i64 = 16;
+
+/// The two tile axes of [`Entry::TiledUnary`] and [`Entry::TiledBinary`].
+///
+/// `x` is the axis the destination is written along (one lane per coordinate);
+/// `y` is the second tile axis. Every other axis is a batch axis. An operand whose
+/// stride along `x` is not -1, 0 or 1 is *staged*: the block reads its tile with
+/// the lanes along `y` into shared memory first, so a transposed operand is read
+/// coalesced along its own unit-stride axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileAxes {
+    pub x: u32,
+    pub y: u32,
+}
+
+fn tile_staged(layout: LayoutRef<'_>, axis_x: usize) -> bool {
+    !matches!(layout.strides()[axis_x], -1..=1)
+}
+
+/// The tile axes for which the tiled entries read every operand and write the
+/// destination coalesced, or `None` when the layout-taking entries
+/// ([`Entry::StridedUnary`], [`Entry::StridedBinary`]) are the better choice.
+///
+/// `x` is the destination's unit-stride axis; `y` is the unit-stride axis of the
+/// first operand that would be staged along `x` (a transposed operand). `None`
+/// when the rank is below two or above [`MAX_RANK`], the destination has no
+/// unit-stride axis, no operand needs staging (every operand is already read
+/// coalesced by the layout-taking entry), the staged operand has no unit-stride
+/// axis, or either tile extent is below [`TILED_MIN_EXTENT`]. This is a policy
+/// helper; [`plan_tiled_unary`] and [`plan_tiled_binary`] accept any valid axes.
+pub fn select_tile_axes<'a>(
+    out: impl Into<LayoutRef<'a>>,
+    operands: &[LayoutRef<'_>],
+) -> Option<TileAxes> {
+    let out = out.into();
+    let rank = out.extents().len();
+    if !(2..=MAX_RANK).contains(&rank) {
+        return None;
+    }
+    let extents = out.extents();
+    let x = (0..rank).find(|&axis| out.strides()[axis].abs() == 1 && extents[axis] > 1)?;
+    let staged = operands
+        .iter()
+        .find(|operand| operand.extents() == extents && tile_staged(**operand, x))?;
+    let y = (0..rank)
+        .find(|&axis| axis != x && staged.strides()[axis].abs() == 1 && extents[axis] > 1)?;
+    if extents[x] < TILED_MIN_EXTENT || extents[y] < TILED_MIN_EXTENT {
+        return None;
+    }
+    Some(TileAxes {
+        x: x as u32,
+        y: y as u32,
+    })
+}
+
+/// The launch of a tiled elementwise entry: a 1-D grid-stride loop over tiles, so
+/// no extent meets a grid limit, and dynamic shared memory for every staged
+/// operand.
+fn tiled_launch(
+    out: LayoutRef<'_>,
+    axes: TileAxes,
+    staged_bytes: &[(LayoutRef<'_>, usize)],
+) -> Result<Launch, Error> {
+    let rank = out.extents().len();
+    if rank > MAX_RANK {
+        return Err(Error::RankOutOfRange);
+    }
+    let (x, y) = (axes.x as usize, axes.y as usize);
+    if x >= rank || y >= rank {
+        return Err(Error::InvalidAxis);
+    }
+    if x == y {
+        return Err(Error::DuplicateAxis);
+    }
+    let len = out.element_count()?;
+    if len == 0 {
+        return Ok(Launch {
+            block: [ELEMENTWISE_TILE, ELEMENTWISE_TILE_ROWS, 1],
+            ..Launch::EMPTY
+        });
+    }
+    let extents = out.extents();
+    let tiles = i64::from(div_ceil_u32(extents[x], ELEMENTWISE_TILE)?)
+        .checked_mul(i64::from(div_ceil_u32(extents[y], ELEMENTWISE_TILE)?))
+        .and_then(|tiles| tiles.checked_mul(len / (extents[x] * extents[y])))
+        .ok_or(Error::Overflow)?;
+    let grid = u32::try_from(tiles.min(i64::from(MAX_GRID_X))).map_err(|_| Error::Overflow)?;
+    let pitch = u64::from(ELEMENTWISE_TILE) + 1;
+    let shared = staged_bytes
+        .iter()
+        .filter(|(layout, _)| tile_staged(*layout, x))
+        .try_fold(0u64, |total, &(_, size)| {
+            u64::from(ELEMENTWISE_TILE)
+                .checked_mul(pitch)
+                .and_then(|elements| elements.checked_mul(size as u64))
+                .and_then(|bytes| total.checked_add(bytes))
+                .ok_or(Error::Overflow)
+        })?;
+    if shared > DEFAULT_SHARED_BYTES {
+        return Err(Error::LaunchLimit);
+    }
+    Ok(Launch {
+        grid: [grid, 1, 1],
+        block: [ELEMENTWISE_TILE, ELEMENTWISE_TILE_ROWS, 1],
+        shared_bytes: u32::try_from(shared).map_err(|_| Error::Overflow)?,
+        variant: RankVariant::Fast,
+    })
+}
+
+/// Plan [`Entry::TiledUnary`]: [`plan_strided_unary`]'s operation and validation,
+/// walked in [`ELEMENTWISE_TILE`]-square tiles of `axes` (see [`TileAxes`]).
+///
+/// The result is bit-identical to [`Entry::StridedUnary`] on the same arguments (a
+/// NaN result's sign and payload are unspecified, as there). The entry has no
+/// `_any` twin: every rank must be at most [`MAX_RANK`].
+///
+/// # Errors
+///
+/// Those of [`plan_strided_unary`], plus [`Error::RankOutOfRange`] above
+/// [`MAX_RANK`], [`Error::InvalidAxis`] for an axis outside the rank and
+/// [`Error::DuplicateAxis`] when `axes.x == axes.y`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_tiled_unary<'a>(
+    op: UnaryOp,
+    dst: DType,
+    src: DType,
+    out: impl Into<LayoutRef<'a>>,
+    out_len: i64,
+    input: impl Into<LayoutRef<'a>>,
+    in_len: i64,
+    axes: TileAxes,
+) -> Result<Launch, Error> {
+    let out = out.into();
+    let input = input.into();
+    plan_strided_unary(op, dst, src, out, out_len, input, in_len)?;
+    tiled_launch(out, axes, &[(input, src.size())])
+}
+
+/// Plan [`Entry::TiledBinary`]: [`plan_strided_binary`]'s operation and
+/// validation, walked in [`ELEMENTWISE_TILE`]-square tiles of `axes`.
+///
+/// Bit-identical to [`Entry::StridedBinary`] on the same arguments, the sticky
+/// status word of the checked forms included. No `_any` twin.
+///
+/// # Errors
+///
+/// As [`plan_tiled_unary`].
+#[allow(clippy::too_many_arguments)]
+pub fn plan_tiled_binary<'a>(
+    op: StridedBinaryOp,
+    dtype: DType,
+    out: impl Into<LayoutRef<'a>>,
+    out_len: i64,
+    lhs: impl Into<LayoutRef<'a>>,
+    lhs_len: i64,
+    rhs: impl Into<LayoutRef<'a>>,
+    rhs_len: i64,
+    axes: TileAxes,
+) -> Result<Launch, Error> {
+    let out = out.into();
+    let lhs = lhs.into();
+    let rhs = rhs.into();
+    plan_strided_binary(op, dtype, out, out_len, lhs, lhs_len, rhs, rhs_len)?;
+    tiled_launch(out, axes, &[(lhs, dtype.size()), (rhs, dtype.size())])
 }
 
 // --- revision 7: linalg auxiliaries -----------------------------------------

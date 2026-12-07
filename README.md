@@ -67,6 +67,12 @@ a compact copy. Each is bit-identical to the flat entry it mirrors on a compact 
 (a NaN result's sign and payload are unspecified). `t4a_cuda_binary` gains
 scalar-side `ADD` and `SUB` tags. See [the slice plan](docs/design/slice-strided-elementwise.md).
 
+Revision 16 adds tiled twins of two of them — `t4a_cuda_tiled_unary` and
+`t4a_cuda_tiled_binary` — which walk the domain in 32 x 32 tiles and stage a
+transposed operand through shared memory, so its read and the destination's write
+are both coalesced (tenferro-rs#2973). They are bit-identical to the strided entries;
+`select_tile_axes` says when to use them. See [the slice plan](docs/design/slice-tiled-elementwise.md).
+
 Not implemented, deliberately: nothing in the kernel inventory. Compilation, module
 loading and artifact persistence are the caller's, per
 [the prepare contract](docs/design/cubecl-kernel-port.md#preparation-compilation-and-private-caches);

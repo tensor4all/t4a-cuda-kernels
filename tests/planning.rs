@@ -3080,7 +3080,8 @@ fn every_pinned_tenferro_cuda_kernel_resolves_to_an_entry() {
     // Revision 11's entries are ABI-introduced: the pinned inventory is tenferro's
     // historical kernel list and does not name a layout-taking triangle view or a
     // window write. Revision 15's layout-taking elementwise entries are
-    // ABI-introduced too: the baseline staged every strided operand.
+    // ABI-introduced too: the baseline staged every strided operand. So are revision
+    // 16's tiled twins of two of them.
     let without_baseline = [
         "t4a_cuda_div",
         "t4a_cuda_tril_view",
@@ -3090,6 +3091,8 @@ fn every_pinned_tenferro_cuda_kernel_resolves_to_an_entry() {
         "t4a_cuda_strided_binary",
         "t4a_cuda_strided_compare",
         "t4a_cuda_strided_select",
+        "t4a_cuda_tiled_unary",
+        "t4a_cuda_tiled_binary",
     ];
     for entry in Entry::ALL {
         let name = entry.name();
@@ -4174,4 +4177,247 @@ fn revision_15_layout_taking_elementwise_planners() {
         assert!(!op.accepts(DType::Bool, ScalarSide::Right));
     }
     assert_eq!((BinaryOp::Add.tag(), BinaryOp::Sub.tag()), (14, 15));
+}
+
+#[test]
+fn revision_16_tiled_elementwise_planners() {
+    use t4a_cuda_kernels::{
+        plan_tiled_binary, plan_tiled_unary, select_tile_axes, LayoutRef, StridedBinaryOp,
+        TileAxes, UnaryOp, ELEMENTWISE_TILE, ELEMENTWISE_TILE_ROWS,
+    };
+    let tile_bytes = |size: u32| ELEMENTWISE_TILE * (ELEMENTWISE_TILE + 1) * size;
+    let out = Layout::compact(&[1024, 1024]).unwrap();
+    let transposed = Layout::new(&[1024, 1024], &[1024, 1], 0).unwrap();
+    let axes = TileAxes { x: 0, y: 1 };
+
+    // The benchmark's transposed f64 read: one staged operand, a 32 x 32 tile grid.
+    assert_eq!(
+        select_tile_axes(&out, &[LayoutRef::from(&transposed)]),
+        Some(axes)
+    );
+    let launch = plan_tiled_unary(
+        UnaryOp::Neg,
+        DType::F64,
+        DType::F64,
+        &out,
+        1 << 20,
+        &transposed,
+        1 << 20,
+        axes,
+    )
+    .unwrap();
+    assert_eq!(launch.grid, [32 * 32, 1, 1]);
+    assert_eq!(launch.block, [ELEMENTWISE_TILE, ELEMENTWISE_TILE_ROWS, 1]);
+    assert_eq!(launch.shared_bytes, tile_bytes(8));
+    assert_eq!(launch.variant, RankVariant::Fast);
+
+    // The complex modulus stages the complex source: the shared tile is sized by `src`.
+    let launch = plan_tiled_unary(
+        UnaryOp::Abs,
+        DType::F64,
+        DType::C64,
+        &out,
+        1 << 20,
+        &transposed,
+        1 << 20,
+        axes,
+    )
+    .unwrap();
+    assert_eq!(launch.shared_bytes, tile_bytes(16));
+
+    // Binary: one tile per staged operand; a compact or broadcast operand is read directly.
+    let broadcast = Layout::new(&[1024, 1024], &[0, 1], 0).unwrap();
+    for (lhs, rhs, staged) in [
+        (&transposed, &transposed, 2),
+        (&transposed, &out, 1),
+        (&out, &transposed, 1),
+        (&broadcast, &transposed, 1),
+        (&out, &out, 0),
+    ] {
+        let launch = plan_tiled_binary(
+            StridedBinaryOp::Add,
+            DType::C64,
+            &out,
+            1 << 20,
+            lhs,
+            1 << 20,
+            rhs,
+            1 << 20,
+            axes,
+        )
+        .unwrap();
+        assert_eq!(launch.shared_bytes, staged * tile_bytes(16));
+    }
+    assert!(u64::from(2 * tile_bytes(16)) <= DEFAULT_SHARED_BYTES);
+
+    // A batch: rank 3 with the tile on axes 0 and 2, partial edge tiles.
+    let out3 = Layout::compact(&[33, 5, 40]).unwrap();
+    let perm3 = Layout::new(&[33, 5, 40], &[200, 40, 1], 0).unwrap();
+    let axes3 = select_tile_axes(&out3, &[LayoutRef::from(&perm3)]).unwrap();
+    assert_eq!(axes3, TileAxes { x: 0, y: 2 });
+    let launch = plan_tiled_binary(
+        StridedBinaryOp::Mul,
+        DType::F32,
+        &out3,
+        6600,
+        &perm3,
+        6600,
+        &out3,
+        6600,
+        axes3,
+    )
+    .unwrap();
+    assert_eq!(launch.grid, [2 * 2 * 5, 1, 1]);
+    assert_eq!(launch.shared_bytes, tile_bytes(4));
+
+    // The policy declines layouts the layout-taking entry already reads coalesced,
+    // small tile extents, rank one and a destination with no unit-stride axis.
+    assert_eq!(select_tile_axes(&out, &[LayoutRef::from(&out)]), None);
+    assert_eq!(select_tile_axes(&out, &[LayoutRef::from(&broadcast)]), None);
+    let thin_out = Layout::compact(&[8, 4096]).unwrap();
+    let thin = Layout::new(&[8, 4096], &[4096, 1], 0).unwrap();
+    assert_eq!(select_tile_axes(&thin_out, &[LayoutRef::from(&thin)]), None);
+    let vector = Layout::compact(&[64]).unwrap();
+    let reversed = Layout::new(&[64], &[-1], 63).unwrap();
+    assert_eq!(
+        select_tile_axes(&vector, &[LayoutRef::from(&reversed)]),
+        None
+    );
+    let strided_out = Layout::new(&[64, 64], &[2, 128], 0).unwrap();
+    let t64 = Layout::new(&[64, 64], &[64, 1], 0).unwrap();
+    assert_eq!(
+        select_tile_axes(&strided_out, &[LayoutRef::from(&t64)]),
+        None
+    );
+
+    // Validation: the strided planners' refusals, plus the axes.
+    assert_eq!(
+        plan_tiled_unary(
+            UnaryOp::Exp,
+            DType::I32,
+            DType::I32,
+            &out,
+            1 << 20,
+            &transposed,
+            1 << 20,
+            axes
+        ),
+        Err(Error::UnsupportedOp)
+    );
+    assert_eq!(
+        plan_tiled_unary(
+            UnaryOp::Neg,
+            DType::F64,
+            DType::F64,
+            &out,
+            1 << 20,
+            &transposed,
+            (1 << 20) - 1,
+            axes
+        ),
+        Err(Error::OffsetOutOfSpan)
+    );
+    for (bad, error) in [
+        (TileAxes { x: 0, y: 2 }, Error::InvalidAxis),
+        (TileAxes { x: 1, y: 1 }, Error::DuplicateAxis),
+    ] {
+        assert_eq!(
+            plan_tiled_unary(
+                UnaryOp::Neg,
+                DType::F64,
+                DType::F64,
+                &out,
+                1 << 20,
+                &transposed,
+                1 << 20,
+                bad
+            ),
+            Err(error)
+        );
+    }
+    assert_eq!(
+        plan_tiled_binary(
+            StridedBinaryOp::Pow,
+            DType::I64,
+            &out,
+            1 << 20,
+            &transposed,
+            1 << 20,
+            &out,
+            1 << 20,
+            axes
+        ),
+        Err(Error::UnsupportedOp)
+    );
+    let wide = WideLayout::compact(vec![2; MAX_RANK + 1]).unwrap();
+    assert_eq!(
+        plan_tiled_unary(
+            UnaryOp::Neg,
+            DType::F32,
+            DType::F32,
+            &wide,
+            512,
+            &wide,
+            512,
+            axes
+        ),
+        Err(Error::RankOutOfRange)
+    );
+    // Every operand has exactly the destination's extents (the kernel decodes batch and tile
+    // coordinates through `out`'s extents): an extent-1 operand axis with a non-zero stride is
+    // refused, a broadcast axis must be stride 0 at the full extent.
+    let row = Layout::new(&[1, 1024], &[1024, 1], 0).unwrap();
+    assert_eq!(
+        plan_tiled_unary(
+            UnaryOp::Neg,
+            DType::F64,
+            DType::F64,
+            &out,
+            1 << 20,
+            &row,
+            1024,
+            axes
+        ),
+        Err(Error::ShapeMismatch)
+    );
+    assert_eq!(
+        plan_tiled_binary(
+            StridedBinaryOp::Add,
+            DType::F64,
+            &out,
+            1 << 20,
+            &transposed,
+            1 << 20,
+            &row,
+            1024,
+            axes
+        ),
+        Err(Error::ShapeMismatch)
+    );
+
+    // An empty domain is a validated empty launch.
+    let empty = Layout::compact(&[7, 0]).unwrap();
+    let launch = plan_tiled_unary(
+        UnaryOp::Neg,
+        DType::F32,
+        DType::F32,
+        &empty,
+        0,
+        &empty,
+        0,
+        axes,
+    )
+    .unwrap();
+    assert!(launch.is_empty());
+
+    // The tiled entries are exported from the elementwise module, have no `_any` twin,
+    // and are listed as ABI-introduced.
+    for entry in [Entry::TiledUnary, Entry::TiledBinary] {
+        assert!(Entry::ALL.contains(&entry));
+        assert!(entry.general().is_none());
+        assert_eq!(
+            t4a_cuda_kernels::source::module_of(entry).unwrap().name,
+            "elementwise"
+        );
+    }
 }

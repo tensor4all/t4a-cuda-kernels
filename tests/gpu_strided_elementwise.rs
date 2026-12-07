@@ -14,6 +14,8 @@
 //! logical domain, and the guard behind it must stay untouched. Rank 9 exercises the
 //! `_any` symbols, and the fast and general symbols must agree at rank <= 8.
 //!
+//! Revision 16's tiled entries are checked against the strided entries at the end.
+//!
 //! Run with `cargo test -j 16 --features gpu-tests --test gpu_strided_elementwise`;
 //! requires a CUDA device.
 
@@ -22,9 +24,10 @@ mod gpu;
 use gpu::{launch, launches, read_bytes, upload, written, Buf, Session, Slot};
 use t4a_cuda_kernels::{
     plan_binary, plan_compare, plan_elementwise, plan_select, plan_strided_binary,
-    plan_strided_compare, plan_strided_select, plan_strided_unary, plan_unary, BinaryOp, CLayout,
-    CLayoutAny, CompareOp, DType, Entry, Launch, Layout, ScalarSide, StridedBinaryOp, UnaryOp,
-    WideLayout, FLAT_BLOCK, MAX_RANK,
+    plan_strided_compare, plan_strided_select, plan_strided_unary, plan_tiled_binary,
+    plan_tiled_unary, plan_unary, select_tile_axes, BinaryOp, CLayout, CLayoutAny, CompareOp,
+    DType, Entry, Launch, Layout, ScalarSide, StridedBinaryOp, TileAxes, UnaryOp, WideLayout,
+    ELEMENTWISE_TILE, FLAT_BLOCK, MAX_RANK,
 };
 
 const SENTINEL: u8 = 0xCD;
@@ -1466,4 +1469,272 @@ fn complex_multiply_contraction_agrees_between_flat_and_strided() {
             assert_eq!(out, flat, "Mul {dtype:?} general={general}");
         }
     }
+}
+
+// --- revision 16: the tiled entries against the layout-taking entries -------------
+//
+// `t4a_cuda_tiled_unary` / `_binary` must write the same bits (NaN as above) and
+// the same status word as `t4a_cuda_strided_unary` / `_binary` on the same
+// operands, for every accepted `(op, dtype)`. Parallelism: the tile axes are taken
+// both as the policy picks them and as other valid pairs, including a batch axis
+// and partial edge tiles (67 and 13 are not multiples of 32); a transposed
+// `[97, 70]` domain stages its operand; one 103 000-element case per family; and
+// the destination's guard must stay untouched.
+
+/// `[x, y]` tile axes of the shared 3-axis fixture, then a 2-axis transposed case.
+const TILE_AXES: [(u32, u32); 3] = [(0, 2), (0, 1), (1, 0)];
+const TRANSPOSED: [i64; 2] = [97, 70];
+
+fn tiled_plan_grid(extents: &[i64], axes: TileAxes) -> u32 {
+    let tile = i64::from(ELEMENTWISE_TILE);
+    let (x, y) = (extents[axes.x as usize], extents[axes.y as usize]);
+    let batch: i64 = count(extents) / (x * y);
+    ((x + tile - 1) / tile * ((y + tile - 1) / tile) * batch) as u32
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tiled_unary(
+    session: &Session,
+    (op, dst, src): (UnaryOp, DType, DType),
+    extents: &[i64],
+    in_kind: Kind,
+    out_kind: Kind,
+    axes: TileAxes,
+) {
+    let len = count(extents);
+    let input = operand(session, in_kind, extents, src, 31 + op.tag() as u64);
+    let in_geometry = geometry(session, &input.layout);
+    let mut results = Vec::new();
+    for tiled in [false, true] {
+        let out = destination(session, out_kind, extents, dst);
+        let out_geometry = geometry(session, &out.layout);
+        let (name, plan, mut slots) = if tiled {
+            let plan = plan_tiled_unary(
+                op,
+                dst,
+                src,
+                &out.layout,
+                out.len as i64,
+                &input.layout,
+                input.len as i64,
+                axes,
+            )
+            .unwrap();
+            assert_eq!(plan.grid, [tiled_plan_grid(extents, axes), 1, 1]);
+            let slots = vec![
+                Slot::ptr(&out.buffer),
+                Slot::ptr(&input.buffer),
+                slot(&out_geometry, false),
+                slot(&in_geometry, false),
+                Slot::i32(dst.tag()),
+                Slot::i32(src.tag()),
+                Slot::i32(op.tag()),
+                Slot::i32(axes.x as i32),
+                Slot::i32(axes.y as i32),
+            ];
+            ("t4a_cuda_tiled_unary", plan, slots)
+        } else {
+            let plan = plan_strided_unary(
+                op,
+                dst,
+                src,
+                &out.layout,
+                out.len as i64,
+                &input.layout,
+                input.len as i64,
+            )
+            .unwrap();
+            let slots = vec![
+                Slot::ptr(&out.buffer),
+                Slot::ptr(&input.buffer),
+                slot(&out_geometry, false),
+                slot(&in_geometry, false),
+                Slot::i32(dst.tag()),
+                Slot::i32(src.tag()),
+                Slot::i32(op.tag()),
+                Slot::i64(len),
+            ];
+            ("t4a_cuda_strided_unary", plan, slots)
+        };
+        launch(session.function(name), &plan, session.stream(), &mut slots);
+        results.push(out.logical(session));
+    }
+    assert_same(
+        &results[1],
+        &results[0],
+        dst,
+        &format!(
+            "tiled_unary {op:?} {dst:?}<-{src:?} in {in_kind:?} out {out_kind:?} extents {extents:?} axes {axes:?}"
+        ),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tiled_binary(
+    session: &Session,
+    op: StridedBinaryOp,
+    dtype: DType,
+    extents: &[i64],
+    (lhs_kind, rhs_kind, out_kind): (Kind, Kind, Kind),
+    axes: TileAxes,
+) {
+    let len = count(extents);
+    let seed = 300 + op.tag() as u64 * 7;
+    let lhs = operand(session, lhs_kind, extents, dtype, seed);
+    let rhs = operand(session, rhs_kind, extents, dtype, seed + 3);
+    let lhs_geometry = geometry(session, &lhs.layout);
+    let rhs_geometry = geometry(session, &rhs.layout);
+    let mut results = Vec::new();
+    let mut words = Vec::new();
+    for tiled in [false, true] {
+        let out = destination(session, out_kind, extents, dtype);
+        let out_geometry = geometry(session, &out.layout);
+        let word = status(session);
+        let err = if op.uses_status() {
+            Slot::ptr(&word)
+        } else {
+            Slot::i64(0)
+        };
+        let mut slots = vec![
+            Slot::ptr(&out.buffer),
+            Slot::ptr(&lhs.buffer),
+            Slot::ptr(&rhs.buffer),
+            slot(&out_geometry, false),
+            slot(&lhs_geometry, false),
+            slot(&rhs_geometry, false),
+            Slot::i32(dtype.tag()),
+            Slot::i32(op.tag()),
+        ];
+        let (name, plan) = if tiled {
+            let plan = plan_tiled_binary(
+                op,
+                dtype,
+                &out.layout,
+                out.len as i64,
+                &lhs.layout,
+                lhs.len as i64,
+                &rhs.layout,
+                rhs.len as i64,
+                axes,
+            )
+            .unwrap();
+            assert_eq!(plan.grid, [tiled_plan_grid(extents, axes), 1, 1]);
+            slots.push(Slot::i32(axes.x as i32));
+            slots.push(Slot::i32(axes.y as i32));
+            ("t4a_cuda_tiled_binary", plan)
+        } else {
+            let plan = plan_strided_binary(
+                op,
+                dtype,
+                &out.layout,
+                out.len as i64,
+                &lhs.layout,
+                lhs.len as i64,
+                &rhs.layout,
+                rhs.len as i64,
+            )
+            .unwrap();
+            slots.push(Slot::i64(len));
+            ("t4a_cuda_strided_binary", plan)
+        };
+        slots.push(err);
+        launch(session.function(name), &plan, session.stream(), &mut slots);
+        results.push(out.logical(session));
+        words.push(read_bytes(session, &word));
+    }
+    let context = format!(
+        "tiled_binary {op:?} {dtype:?} lhs {lhs_kind:?} rhs {rhs_kind:?} out {out_kind:?} extents {extents:?} axes {axes:?}"
+    );
+    assert_same(&results[1], &results[0], dtype, &context);
+    assert_eq!(words[1], words[0], "status word: {context}");
+}
+
+#[test]
+fn tiled_unary_is_bit_identical_to_the_strided_entry() {
+    let session = Session::with_modules(&["elementwise"]);
+    let kinds = [
+        (Kind::Permuted, Kind::Compact),
+        (Kind::Padded, Kind::Permuted),
+        (Kind::Broadcast, Kind::Compact),
+        (Kind::Reversed, Kind::Permuted),
+        (Kind::Compact, Kind::Compact),
+    ];
+    for pair in unary_pairs() {
+        for &(in_kind, out_kind) in &kinds {
+            for (x, y) in TILE_AXES {
+                run_tiled_unary(
+                    &session,
+                    pair,
+                    &EXTENTS,
+                    in_kind,
+                    out_kind,
+                    TileAxes { x, y },
+                );
+            }
+        }
+        let (transposed, _) = layout(Kind::Permuted, &TRANSPOSED);
+        let (out, _) = layout(Kind::Compact, &TRANSPOSED);
+        let axes = select_tile_axes(&out, &[transposed.as_ref()]).unwrap();
+        assert_eq!(axes, TileAxes { x: 0, y: 1 });
+        run_tiled_unary(
+            &session,
+            pair,
+            &TRANSPOSED,
+            Kind::Permuted,
+            Kind::Compact,
+            axes,
+        );
+    }
+    let before = launches();
+    run_tiled_unary(
+        &session,
+        (UnaryOp::Exp, DType::F64, DType::F64),
+        &BIG,
+        Kind::Permuted,
+        Kind::Compact,
+        TileAxes { x: 0, y: 1 },
+    );
+    assert_eq!(launches() - before, 2, "one strided and one tiled launch");
+}
+
+#[test]
+fn tiled_binary_is_bit_identical_to_the_strided_entry() {
+    let session = Session::with_modules(&["elementwise"]);
+    let mut covered = 0;
+    for op in STRIDED_BINARY {
+        for dtype in NUMERIC {
+            if !op.accepts(dtype) {
+                continue;
+            }
+            covered += 1;
+            for &kinds in &BINARY_KINDS {
+                for (x, y) in TILE_AXES {
+                    run_tiled_binary(&session, op, dtype, &EXTENTS, kinds, TileAxes { x, y });
+                }
+            }
+            // Both operands transposed (two staged tiles), and one of each.
+            for kinds in [
+                (Kind::Permuted, Kind::Permuted, Kind::Compact),
+                (Kind::Compact, Kind::Permuted, Kind::Compact),
+            ] {
+                run_tiled_binary(
+                    &session,
+                    op,
+                    dtype,
+                    &TRANSPOSED,
+                    kinds,
+                    TileAxes { x: 0, y: 1 },
+                );
+            }
+        }
+    }
+    assert_eq!(covered, 18 + 4 + 8 + 4 + 6);
+    run_tiled_binary(
+        &session,
+        StridedBinaryOp::Add,
+        DType::F64,
+        &BIG,
+        (Kind::Permuted, Kind::Permuted, Kind::Compact),
+        TileAxes { x: 0, y: 1 },
+    );
 }

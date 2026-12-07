@@ -4,7 +4,7 @@
 # hipshim.h, then checks t4a_cuda_tiled_{unary,binary} bit-for-bit against
 # t4a_cuda_strided_{unary,binary} and times flat / strided / tiled launches.
 #
-# Usage: bench/hip-gfx1150/run.sh [ARCH] [OUTDIR]   (default gfx1150, ./hip-out)
+# Usage: bench/hip-gfx1150/run.sh [ARCH] [OUTDIR]   (default gfx1150, hip-out under the current directory)
 # Outputs: OUTDIR/correctness.txt, OUTDIR/bench.csv, OUTDIR/transpose-ref.csv
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"

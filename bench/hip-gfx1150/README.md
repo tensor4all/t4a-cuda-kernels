@@ -6,12 +6,15 @@ directly, so an AMD GPU (here gfx1150, ROCm 7.2.1) can check and time the CUDA s
 when no NVIDIA device is available.
 
 ```bash
-bench/hip-gfx1150/run.sh [ARCH] [OUTDIR]   # defaults: gfx1150, ./hip-out
+bench/hip-gfx1150/run.sh [ARCH] [OUTDIR]   # defaults: gfx1150, $PWD/hip-out (the caller's directory)
 ```
 
 - `harness check`: `t4a_cuda_tiled_{unary,binary}` against `t4a_cuda_strided_{unary,binary}`
   over all six dtypes, every accepted tag and nine layouts; prints the number of
-  differing launches (NaN components compare equal to NaN).
+  differing launches (NaN components compare equal to NaN). `run.sh` runs it first and
+  writes its last line, `CORRECTNESS: <n> launches compared, <m> mismatching`, to
+  `OUTDIR/correctness.txt`; the PR's "1242 launches, 0 mismatching" is that line from
+  `bench/hip-gfx1150/run.sh gfx1150 /tmp/hip-out` at the PR head.
 - `harness bench`: median per-launch time (21 samples of 50 launches, after 20 warm-up
   launches, HIP events) of the flat entry on a compact input, the strided entry and the
   tiled entry on transposed / permuted views.

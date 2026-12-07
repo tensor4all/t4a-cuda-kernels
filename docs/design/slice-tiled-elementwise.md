@@ -81,9 +81,9 @@ the first operand that would be staged along `x`, or `None` (use the strided ent
 
 No NVIDIA device was available to the author; the CUDA tests above are compiled (`--no-run`) but not run here. The
 kernel source was compiled with `hipcc` for gfx1150 (Radeon 890M, ROCm 7.2.1, a three-line shim mapping
-`__shfl_xor_sync` and the HIP runtime header) and checked against `t4a_cuda_strided_*` from the same source: 1242
+`__shfl_xor_sync` and the HIP runtime header; `bench/hip-gfx1150/hipshim.h`) and checked against `t4a_cuda_strided_*` from the same source: 1242
 launches over all six dtypes, every accepted unary and binary tag (operand order swapped for binary) and nine
 layouts (square and odd transposes, offsets, reversed axes, broadcast, 3-D and 4-D permutations with batch axes,
-thin `2 x 3000` and `3000 x 3` domains), 0 differing elements. The harness, the shim and the timing driver are in
+thin `2 x 3000` and `3000 x 3` domains), 0 differing elements (`bench/hip-gfx1150/run.sh gfx1150 OUTDIR`, line `CORRECTNESS: 1242 launches compared, 0 mismatching` in `OUTDIR/correctness.txt`). The harness, the shim and the timing driver are in
 `bench/hip-gfx1150/` (`run.sh`); timings are in the PR. The unary write loop is not unrolled: with `#pragma unroll 4`
 a transposed f32 `[1024, 1024]` neg measured 237 us against 192 us without, f64 within noise.

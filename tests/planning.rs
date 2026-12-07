@@ -4363,6 +4363,37 @@ fn revision_16_tiled_elementwise_planners() {
         ),
         Err(Error::RankOutOfRange)
     );
+    // Every operand has exactly the destination's extents (the kernel decodes batch and tile
+    // coordinates through `out`'s extents): an extent-1 operand axis with a non-zero stride is
+    // refused, a broadcast axis must be stride 0 at the full extent.
+    let row = Layout::new(&[1, 1024], &[1024, 1], 0).unwrap();
+    assert_eq!(
+        plan_tiled_unary(
+            UnaryOp::Neg,
+            DType::F64,
+            DType::F64,
+            &out,
+            1 << 20,
+            &row,
+            1024,
+            axes
+        ),
+        Err(Error::ShapeMismatch)
+    );
+    assert_eq!(
+        plan_tiled_binary(
+            StridedBinaryOp::Add,
+            DType::F64,
+            &out,
+            1 << 20,
+            &transposed,
+            1 << 20,
+            &row,
+            1024,
+            axes
+        ),
+        Err(Error::ShapeMismatch)
+    );
 
     // An empty domain is a validated empty launch.
     let empty = Layout::compact(&[7, 0]).unwrap();

@@ -349,8 +349,8 @@ static void run_bench(const char* csv) {
         printf("%s %s unary %s: flat %.2f us, strided %.2f us, tiled %.2f us (strided/tiled %.2fx)\n", s.name, dname(dt), u.name, flat, str, til, str / til);
         fflush(stdout); fflush(f);
       }
-      struct Bo { const char* name; int op; int flat_binop; };
-      for (Bo bo : {Bo{"add", 0, -1}, Bo{"mul", 2, -1}, Bo{"div", 3, -1}, Bo{"max", 4, 0}, Bo{"rem", 7, 0}}) {
+      struct Bo { const char* name; int op; };
+      for (Bo bo : {Bo{"add", 0}, Bo{"mul", 2}, Bo{"div", 3}, Bo{"max", 4}, Bo{"rem", 7}}) {
         if (g_quick && bo.op != 0) continue;
         size_t shm = 2 * 32 * 33 * dsize(dt);
         double flat = time_us([&] { hipLaunchKernelGGL(t4a_cuda_strided_binary, dim3(fg), dim3(256), 0, 0, dout, da, db, lo, lo, lo, dt, bo.op, n, (unsigned*)nullptr); });

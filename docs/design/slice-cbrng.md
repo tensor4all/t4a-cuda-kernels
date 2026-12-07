@@ -34,7 +34,7 @@ grid and block). No block size, grid shape or thread count appears in what is wr
 | `rng_uniform<R, float/double>` | words `W e .. W e + W` (`W` = 1, 2) | exact mantissa fill; complex = interleaved scalars, `n = 2 * elements` |
 | `rng_integer<R, int/long long>` | words `2 e, 2 e + 1` (high first) | Lemire 64-bit multiply, no rejection; `hi <= lo` gives `lo`; `lo`, `hi` are device scalars |
 | `pair_draws<R, T, F>` | draw `e / 2` = words `2W (e/2) ..`, parity `e & 1` | the normal sample shape; `F::apply(a, b, odd)` is step 4's |
-| `rng_split<R>` | key `j` of the split | `key_stride`/`word_stride` give interleaved `(2, 1)` or column-major `[n, 2]` `(1, n)` |
+| `rng_split<R>` | key `j` of the split | the input key is read at `key_word_stride` like every template; the output's `key_stride`/`word_stride` give interleaved `(2, 1)` or column-major `[n, 2]` `(1, n)` |
 | `rng_fold_in<R>` | one derived key | scalar op, one thread does it |
 
 * One key per launch, at any word stride: every template takes `key` and
@@ -70,8 +70,16 @@ compiled in the tests for `sm_70`, `sm_80`, `sm_90` (cubin, nvcc 12.0) and
 ## 4. Verification
 
 `tests/gpu_cbrng.rs` (GPU, `--features gpu-tests`): the Random123 vectors on the
-device and every output of about 10^6 elements bit for bit against the `cbrng` crate
-(a git dev-lane dependency, see `Cargo.toml`); launch independence over five shapes
-(one 33-thread block, 3-D grid and blocks, an oversubscribed grid), chunked launches,
-a first index above 2^32, a guard slab after every output; the header compiled under
-NVRTC. `tests/planning.rs` (CPU): the header is exposed and includes nothing.
+device; each sampling kernel's whole output of `N` = 4 099 elements (prime, so the
+last block, warp and counter block are partial) bit for bit against the `cbrng` crate
+(a git dev-lane dependency, see `Cargo.toml`), at first index 0 and above 2^32, with
+the integer edge ranges (`hi <= lo`, width 1, full `i32`/`i64`); launch
+independence over five shapes (one 33-thread block, 3-D grid and blocks, an
+oversubscribed grid of 2^16 blocks) on a whole output of about 10^6 elements
+(`N_LARGE` = 1 000 003), checked against the reference; chunked launches; a guard
+slab after every output; strided keys: key `j` of a column-major `[37, 2]` split,
+read with `key_word_stride` = 37 and the word a stride of 1 would read overwritten,
+for bits, uniform, pair draws and integers of both widths; the header compiled under
+NVRTC. Only the launch-independence test runs at 10^6 elements; every other
+comparison is at `N` or smaller. These tests run on a GPU host only; hosted CI
+compiles the instantiations (`kernel-compile`) but does not run them. `tests/planning.rs` (CPU): the header is exposed and includes nothing.

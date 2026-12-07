@@ -3,7 +3,7 @@
 //!
 //! The reference is the scalar Rust crate `cbrng`: every device result is
 //! compared **bit for bit** with it, over whole outputs (thousands of
-//! elements, far beyond one block), not with a second table of expected values.
+//! elements, far beyond one block; about 10^6 in the launch-independence test), not with a second table of expected values.
 //! The only literals are the published Random123 known-answer vectors, which
 //! anchor the reference itself; the test also asserts that the reference still
 //! produces them, so the table cannot drift from the crate.
@@ -479,10 +479,18 @@ fn split_and_fold_in_match_the_reference() {
 // ---------------------------------------------------------------------------
 
 const KEY: [u32; 2] = [0x2026_1129, 0x0cbc_0001];
-/// Not a multiple of any block size, warp, or words per block. Big enough
-/// for several 256-thread blocks and for chunk cuts at 7 and 2 049, small
-/// enough that a whole-output comparison on the host is fast.
+/// The default output length of the reference comparisons. 4 099 is prime, so
+/// it is not a multiple of any thread count per block in `SHAPES` (33, 21, 256,
+/// 32, 128), of a warp (32), or of the words per block (4, 2): the last block,
+/// warp and counter block are partial. It spans 17 blocks of 256 threads and
+/// the chunk cuts at 7 and 2 049; it is small enough for a fast host check.
 const N: usize = 4_099;
+/// The output length of the launch-independence test: prime, like `N`, and
+/// large enough (about 10^6) that the one-block shape loops some 30 000 times
+/// per thread, while `SHAPES[4]` (2^16 blocks of 128 threads, about 8.4 * 10^6
+/// threads) still has more threads than elements and is compared against the
+/// whole output.
+const N_LARGE: usize = 1_000_003;
 /// Above 2^32, so the 64-bit counter arithmetic is exercised; odd, so a
 /// draw starts mid-block.
 const FIRST_HIGH: u64 = (1 << 32) + 5;
@@ -672,28 +680,37 @@ fn fill_with<T: Copy>(
     read_guarded(session, &out, n)
 }
 
-/// The same key and index range at five block sizes and grid shapes gives the
-/// same bits, and those bits are the reference's. The shapes include one
-/// 33-thread block (every thread loops over thousands of elements), 3-D grids
-/// and blocks, and a grid with far more threads than elements.
+/// The same key and index range (`N_LARGE` elements) at five block sizes and
+/// grid shapes gives the same bits, and those bits are the reference's. The
+/// shapes include one 33-thread block (every thread loops over some 30 000
+/// elements), 3-D grids and blocks, and a grid with far more threads than
+/// elements (`SHAPES[4]`, over the whole output).
 #[test]
 fn the_result_is_independent_of_the_launch_configuration() {
     let session = Session::new(SOURCE);
     for alg in ALGS {
         for first in [0u64, FIRST_HIGH] {
-            let baseline_f32: Vec<u32> =
-                fill_with(&session, alg, "cbrng_uniform_f32", first, N, SHAPES[0]);
+            let baseline_f32: Vec<u32> = fill_with(
+                &session,
+                alg,
+                "cbrng_uniform_f32",
+                first,
+                N_LARGE,
+                SHAPES[0],
+            );
             let baseline_pair: Vec<u64> =
-                fill_with(&session, alg, "cbrng_pair_f64", first, N, SHAPES[0]);
+                fill_with(&session, alg, "cbrng_pair_f64", first, N_LARGE, SHAPES[0]);
             let baseline_bits: Vec<u32> =
-                fill_with(&session, alg, "cbrng_bits", first, N, SHAPES[0]);
+                fill_with(&session, alg, "cbrng_bits", first, N_LARGE, SHAPES[0]);
             for shape in &SHAPES[1..] {
                 let again: Vec<u32> =
-                    fill_with(&session, alg, "cbrng_uniform_f32", first, N, *shape);
+                    fill_with(&session, alg, "cbrng_uniform_f32", first, N_LARGE, *shape);
                 assert!(again == baseline_f32, "{alg:?} uniform f32 at {shape:?}");
-                let again: Vec<u64> = fill_with(&session, alg, "cbrng_pair_f64", first, N, *shape);
+                let again: Vec<u64> =
+                    fill_with(&session, alg, "cbrng_pair_f64", first, N_LARGE, *shape);
                 assert!(again == baseline_pair, "{alg:?} pair f64 at {shape:?}");
-                let again: Vec<u32> = fill_with(&session, alg, "cbrng_bits", first, N, *shape);
+                let again: Vec<u32> =
+                    fill_with(&session, alg, "cbrng_bits", first, N_LARGE, *shape);
                 assert!(again == baseline_bits, "{alg:?} bits at {shape:?}");
             }
             // ... and the baseline is the reference.
@@ -816,8 +833,13 @@ fn the_header_compiles_under_nvrtc() {
 const SPLIT_N: usize = 37;
 const KEY_J: usize = 5;
 
-/// A word no key of the split has, written at offset +1 of key `KEY_J`'s first
-/// word, where a reader with `key_word_stride = 1` would look for the second.
+/// The value written over the word at offset +1 of key `KEY_J`'s first word
+/// (the first word of key `KEY_J + 1`), where a reader with
+/// `key_word_stride = 1` would look for the second. `split_column_major`
+/// asserts that it differs from both words of key `KEY_J`, so a stride-1 read
+/// yields a key other than `KEY_J`. Nothing is claimed about the other keys of
+/// the split: the test's power comes from overwriting a real key word, not
+/// from the value being unique.
 const POISON: u32 = 0xDEAD_C0DE;
 
 /// Splits `KEY` into a column-major `[SPLIT_N, 2]` tensor on the device,
@@ -846,14 +868,16 @@ fn split_column_major(session: &Session, alg: Alg) -> (Buf, [u32; 2]) {
         assert_eq!([device[j], device[SPLIT_N + j]], *e, "{alg:?} split {j}");
     }
     let key = expected[KEY_J];
+    assert_ne!(POISON, key[0]);
     assert_ne!(POISON, key[1]);
     device[KEY_J + 1] = POISON;
     (upload(session, &device), key)
 }
 
 /// Samples through `split + KEY_J` with `key_word_stride = SPLIT_N` equal the
-/// reference on the split's key `KEY_J`, for both algorithms and for bits,
-/// uniform (f32, f64) and pair draws. The key pointer is the split buffer
+/// reference on the split's key `KEY_J`, for both algorithms and for every
+/// sampling kernel that takes `key_word_stride`: bits, uniform (f32, f64),
+/// pair draws (f32, f64) and integers (i32, i64). The key pointer is the split buffer
 /// advanced by `KEY_J` words, and the word at offset +1 is poisoned, so a
 /// stride of 1 would read the poison as the key's second word.
 #[test]
@@ -919,6 +943,89 @@ fn strided_key_sampling_matches_the_reference_on_the_split_key() {
         for (i, w) in device.iter().enumerate() {
             let want = alg.uniform_f64(key, first + i as u64).to_bits();
             assert_eq!(*w, want, "{alg:?} uniform f64 {i}");
+        }
+
+        let out = guarded_out::<u32>(&session, n);
+        launch(
+            &session,
+            &format!("cbrng_pair_f32_{}", alg.name()),
+            SHAPES[0],
+            &mut [
+                key_ptr(),
+                Slot::i64(SPLIT_N as i64),
+                u64_slot(first),
+                u64_slot(n as u64),
+                Slot::ptr(&out),
+            ],
+        );
+        let device: Vec<u32> = read_guarded(&session, &out, n);
+        for (i, w) in device.iter().enumerate() {
+            let want = alg.pair_f32(key, first + i as u64).to_bits();
+            assert_eq!(*w, want, "{alg:?} pair f32 {i}");
+        }
+
+        let out = guarded_out::<u64>(&session, n);
+        launch(
+            &session,
+            &format!("cbrng_pair_f64_{}", alg.name()),
+            SHAPES[2],
+            &mut [
+                key_ptr(),
+                Slot::i64(SPLIT_N as i64),
+                u64_slot(first),
+                u64_slot(n as u64),
+                Slot::ptr(&out),
+            ],
+        );
+        let device: Vec<u64> = read_guarded(&session, &out, n);
+        for (i, w) in device.iter().enumerate() {
+            let want = alg.pair_f64(key, first + i as u64).to_bits();
+            assert_eq!(*w, want, "{alg:?} pair f64 {i}");
+        }
+
+        // Integers: the dtype slots (`lo`, `hi`) come after `key_word_stride`.
+        let (lo, hi) = (-5i32, 7i32);
+        let out = guarded_out::<i32>(&session, n);
+        launch(
+            &session,
+            &format!("cbrng_integer_i32_{}", alg.name()),
+            SHAPES[1],
+            &mut [
+                key_ptr(),
+                Slot::i64(SPLIT_N as i64),
+                Slot::ptr(&upload(&session, &[lo])),
+                Slot::ptr(&upload(&session, &[hi])),
+                u64_slot(first),
+                u64_slot(n as u64),
+                Slot::ptr(&out),
+            ],
+        );
+        let device: Vec<i32> = read_guarded(&session, &out, n);
+        for (i, d) in device.iter().enumerate() {
+            let want = alg.integer_i32(key, first + i as u64, lo, hi);
+            assert_eq!(*d, want, "{alg:?} integer i32 {i}");
+        }
+
+        let (lo, hi) = (-(1i64 << 40), 1i64 << 40);
+        let out = guarded_out::<i64>(&session, n);
+        launch(
+            &session,
+            &format!("cbrng_integer_i64_{}", alg.name()),
+            SHAPES[3],
+            &mut [
+                key_ptr(),
+                Slot::i64(SPLIT_N as i64),
+                Slot::ptr(&upload(&session, &[lo])),
+                Slot::ptr(&upload(&session, &[hi])),
+                u64_slot(first),
+                u64_slot(n as u64),
+                Slot::ptr(&out),
+            ],
+        );
+        let device: Vec<i64> = read_guarded(&session, &out, n);
+        for (i, d) in device.iter().enumerate() {
+            let want = alg.integer_i64(key, first + i as u64, lo, hi);
+            assert_eq!(*d, want, "{alg:?} integer i64 {i}");
         }
     }
 }

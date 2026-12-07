@@ -56,8 +56,9 @@ struct Key {
   u32 w1;
 };
 
-// The two words of one key are `word_stride` elements apart: 1 for an I32[2]
+// The two words of one key are `word_stride` u32 words apart: 1 for an I32[2]
 // tensor, n for key j of a column-major I32[n, 2] tensor (pass `out + j`).
+// A negative stride is accepted as written (the second word is key[word_stride]).
 __device__ __forceinline__ Key load_key(const u32* key,
                                         long long word_stride) {
   Key k;

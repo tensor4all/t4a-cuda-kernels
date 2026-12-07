@@ -1217,7 +1217,9 @@ __device__ __forceinline__ void tiled_unary_body(void* out_ptr, const void* in_p
       __syncthreads();
     }
     const long long x = origin.x0 + lane;
-#pragma unroll 4
+    // Not unrolled: f32 neg on a 1024^2 transpose measured 237 us with
+    // `#pragma unroll 4` here and 192 us without (gfx1150); f64 within noise.
+#pragma unroll 1
     for (int row = static_cast<int>(threadIdx.y); row < T4A_TILE; row += T4A_TILE_ROWS) {
       const long long y = origin.y0 + row;
       if (x < ext_x && y < ext_y) {

@@ -815,6 +815,9 @@ fn the_header_compiles_under_nvrtc() {
         !source.contains("#include"),
         "the header must include nothing"
     );
+    // Fast math stays off: cudarc 0.19 cannot pass `--use_fast_math=false` (its
+    // `use_fast_math` field only ever emits `--fmad=true`), so the header's guard
+    // relies on NVRTC defining `__USE_FAST_MATH__` as 0 or leaving it undefined.
     for arch in ["compute_70", "compute_80", "compute_90"] {
         let options = CompileOptions {
             arch: Some(arch),

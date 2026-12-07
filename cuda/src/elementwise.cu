@@ -28,9 +28,11 @@
 // scale_in_place_* (L74, L92) is `t4a_cuda_binary` with op MUL, rhs scalar.
 //
 // Every entry is a flat launch over `len` logical elements except
-// t4a_cuda_combined_strided and the revision-15 t4a_cuda_strided_{unary,binary,
-// compare,select}, which decode each flat index through the destination extents
-// and re-address every operand through its own layout.
+// t4a_cuda_combined_strided, the revision-15 t4a_cuda_strided_{unary,binary,
+// compare,select} (which decode each flat index through the destination extents
+// and re-address every operand through its own layout), and the revision-17
+// t4a_cuda_tiled_strided_{unary,binary,compare,select} (which tile axis 0 and
+// axis 1 through dynamic shared memory for coalesced reads and writes).
 
 #include <t4a/abi.cuh>
 
@@ -1093,4 +1095,459 @@ extern "C" __global__ void t4a_cuda_strided_select_any(
     t4a_cuda_layout_any true_layout, t4a_cuda_layout_any false_layout, int dtype, long long len) {
   strided_select_dispatch(out, pred, on_true, on_false, out_layout, pred_layout, true_layout,
                           false_layout, dtype, len);
+}
+
+// --- revision 17: tiled shared-memory strided elementwise -------------------
+//
+// t4a_cuda_tiled_strided_{unary,binary,compare,select} stage strided operands
+// whose axis 1 has stride 1 (and axis 0 has stride != 1) through padded dynamic
+// shared memory so global reads along axis 1 and global writes along axis 0
+// (out_layout.strides[0] == 1) are coalesced. Operands that do not satisfy
+// (strides[0] != 1 && strides[1] == 1) are read directly during the write phase
+// without consuming shared memory.
+//
+// Each element is computed by the exact same device value helper as the generic
+// strided and flat entries, so every non-NaN result (and every checked integer
+// status flag) is bit-identical to t4a_cuda_strided_* and the flat entries.
+//
+// Launch geometry: block = (32, 8, 1), grid = (ceil(M / 32), ceil(N / 32),
+// batches) where M = out.extents[0], N = out.extents[1] and batches =
+// product(out.extents[2..rank]).
+
+namespace {
+
+constexpr int kTiledElemTile = T4A_CUDA_TILED_ELEMENTWISE_TILE;
+constexpr int kTiledElemBlockRows = T4A_CUDA_TILED_ELEMENTWISE_BLOCK_ROWS;
+constexpr int kTiledElemPitch = kTiledElemTile + T4A_CUDA_TILED_ELEMENTWISE_PADDING;
+constexpr int kTiledElemTileElements = kTiledElemTile * kTiledElemPitch;
+
+__device__ __forceinline__ bool is_tiled_operand(const t4a_cuda_layout& layout) {
+  return layout.strides[0] != 1 && layout.strides[1] == 1;
+}
+
+__device__ __forceinline__ void tiled_batch_offsets2(const t4a_cuda_layout& out,
+                                                     const t4a_cuda_layout& a, long long* out_base,
+                                                     long long* a_base) {
+  long long o = out.offset;
+  long long x = a.offset;
+  unsigned int batch = blockIdx.z;
+  for (int axis = 2; axis < out.rank; ++axis) {
+    const unsigned int extent = static_cast<unsigned int>(out.extents[axis]);
+    const unsigned int coord = batch % extent;
+    batch /= extent;
+    o += static_cast<long long>(coord) * out.strides[axis];
+    x += static_cast<long long>(coord) * a.strides[axis];
+  }
+  *out_base = o;
+  *a_base = x;
+}
+
+__device__ __forceinline__ void tiled_batch_offsets3(const t4a_cuda_layout& out,
+                                                     const t4a_cuda_layout& a,
+                                                     const t4a_cuda_layout& b, long long* out_base,
+                                                     long long* a_base, long long* b_base) {
+  long long o = out.offset;
+  long long x = a.offset;
+  long long y = b.offset;
+  unsigned int batch = blockIdx.z;
+  for (int axis = 2; axis < out.rank; ++axis) {
+    const unsigned int extent = static_cast<unsigned int>(out.extents[axis]);
+    const unsigned int coord = batch % extent;
+    batch /= extent;
+    o += static_cast<long long>(coord) * out.strides[axis];
+    x += static_cast<long long>(coord) * a.strides[axis];
+    y += static_cast<long long>(coord) * b.strides[axis];
+  }
+  *out_base = o;
+  *a_base = x;
+  *b_base = y;
+}
+
+__device__ __forceinline__ void tiled_batch_offsets4(const t4a_cuda_layout& out,
+                                                     const t4a_cuda_layout& a,
+                                                     const t4a_cuda_layout& b,
+                                                     const t4a_cuda_layout& c, long long* out_base,
+                                                     long long* a_base, long long* b_base,
+                                                     long long* c_base) {
+  long long o = out.offset;
+  long long x = a.offset;
+  long long y = b.offset;
+  long long z = c.offset;
+  unsigned int batch = blockIdx.z;
+  for (int axis = 2; axis < out.rank; ++axis) {
+    const unsigned int extent = static_cast<unsigned int>(out.extents[axis]);
+    const unsigned int coord = batch % extent;
+    batch /= extent;
+    o += static_cast<long long>(coord) * out.strides[axis];
+    x += static_cast<long long>(coord) * a.strides[axis];
+    y += static_cast<long long>(coord) * b.strides[axis];
+    z += static_cast<long long>(coord) * c.strides[axis];
+  }
+  *out_base = o;
+  *a_base = x;
+  *b_base = y;
+  *c_base = z;
+}
+
+template <typename DstT, typename SrcT, typename Op>
+__device__ __forceinline__ void tiled_strided_unary_apply(void* out_ptr, const void* in_ptr,
+                                                          const t4a_cuda_layout& out_layout,
+                                                          const t4a_cuda_layout& in_layout, Op f) {
+  extern __shared__ unsigned char t4a_cuda_tiled_elem_shared[];
+  SrcT* smem = reinterpret_cast<SrcT*>(t4a_cuda_tiled_elem_shared);
+  DstT* out = static_cast<DstT*>(out_ptr);
+  const SrcT* in = static_cast<const SrcT*>(in_ptr);
+
+  const long long dst_fast_extent = out_layout.extents[0];
+  const long long src_fast_extent = out_layout.extents[1];
+  const long long out_s1 = out_layout.strides[1];
+  const long long in_s0 = in_layout.strides[0];
+
+  long long out_batch_base;
+  long long in_batch_base;
+  tiled_batch_offsets2(out_layout, in_layout, &out_batch_base, &in_batch_base);
+
+  const int tx = static_cast<int>(threadIdx.x);
+  const int ty = static_cast<int>(threadIdx.y);
+  const long long tile_dst_fast = static_cast<long long>(blockIdx.x) * kTiledElemTile;
+  const long long tile_src_fast = static_cast<long long>(blockIdx.y) * kTiledElemTile;
+  const long long load_src_fast = tile_src_fast + tx;
+
+#pragma unroll
+  for (int row = ty; row < kTiledElemTile; row += kTiledElemBlockRows) {
+    const long long dst_fast = tile_dst_fast + row;
+    if (dst_fast < dst_fast_extent && load_src_fast < src_fast_extent) {
+      smem[row * kTiledElemPitch + tx] = in[in_batch_base + dst_fast * in_s0 + load_src_fast];
+    }
+  }
+
+  __syncthreads();
+
+  const long long store_dst_fast = tile_dst_fast + tx;
+#pragma unroll
+  for (int row = ty; row < kTiledElemTile; row += kTiledElemBlockRows) {
+    const long long src_fast = tile_src_fast + row;
+    if (store_dst_fast < dst_fast_extent && src_fast < src_fast_extent) {
+      const long long o = out_batch_base + store_dst_fast + src_fast * out_s1;
+      out[o] = f(smem[tx * kTiledElemPitch + row]);
+    }
+  }
+}
+
+__device__ __forceinline__ void tiled_strided_unary_body(void* out, const void* in,
+                                                         const t4a_cuda_layout& out_layout,
+                                                         const t4a_cuda_layout& in_layout,
+                                                         int dst_dtype, int src_dtype, int op) {
+  if (dst_dtype == T4A_CUDA_F32 && src_dtype == T4A_CUDA_F32) {
+    tiled_strided_unary_apply<float, float>(
+        out, in, out_layout, in_layout, [op](float x) { return unary_float<float>(op, x); });
+  } else if (dst_dtype == T4A_CUDA_F64 && src_dtype == T4A_CUDA_F64) {
+    tiled_strided_unary_apply<double, double>(
+        out, in, out_layout, in_layout, [op](double x) { return unary_float<double>(op, x); });
+  } else if (dst_dtype == T4A_CUDA_I32 && src_dtype == T4A_CUDA_I32) {
+    tiled_strided_unary_apply<int, int>(
+        out, in, out_layout, in_layout, [op](int x) { return unary_int<int>(op, x); });
+  } else if (dst_dtype == T4A_CUDA_I64 && src_dtype == T4A_CUDA_I64) {
+    tiled_strided_unary_apply<long long, long long>(
+        out, in, out_layout, in_layout,
+        [op](long long x) { return unary_int<long long>(op, x); });
+  } else if (dst_dtype == T4A_CUDA_C32 && src_dtype == T4A_CUDA_C32) {
+    tiled_strided_unary_apply<t4a_cuda_c32, t4a_cuda_c32>(
+        out, in, out_layout, in_layout,
+        [op](t4a_cuda_c32 x) { return unary_complex<t4a_cuda_c32, float>(op, x); });
+  } else if (dst_dtype == T4A_CUDA_C64 && src_dtype == T4A_CUDA_C64) {
+    tiled_strided_unary_apply<t4a_cuda_c64, t4a_cuda_c64>(
+        out, in, out_layout, in_layout,
+        [op](t4a_cuda_c64 x) { return unary_complex<t4a_cuda_c64, double>(op, x); });
+  } else if (dst_dtype == T4A_CUDA_F32 && src_dtype == T4A_CUDA_C32) {
+    tiled_strided_unary_apply<float, t4a_cuda_c32>(
+        out, in, out_layout, in_layout,
+        [](t4a_cuda_c32 x) { return t4a_cuda_abs_complex(x); });
+  } else if (dst_dtype == T4A_CUDA_F64 && src_dtype == T4A_CUDA_C64) {
+    tiled_strided_unary_apply<double, t4a_cuda_c64>(
+        out, in, out_layout, in_layout,
+        [](t4a_cuda_c64 x) { return t4a_cuda_abs_complex(x); });
+  }
+}
+
+template <typename DstT, typename SrcT, typename Op>
+__device__ __forceinline__ void tiled_strided_binary_apply(
+    void* out_ptr, const void* lhs_ptr, const void* rhs_ptr, const t4a_cuda_layout& out_layout,
+    const t4a_cuda_layout& lhs_layout, const t4a_cuda_layout& rhs_layout, Op f) {
+  extern __shared__ unsigned char t4a_cuda_tiled_elem_shared[];
+  SrcT* smem = reinterpret_cast<SrcT*>(t4a_cuda_tiled_elem_shared);
+  DstT* out = static_cast<DstT*>(out_ptr);
+  const SrcT* lhs = static_cast<const SrcT*>(lhs_ptr);
+  const SrcT* rhs = static_cast<const SrcT*>(rhs_ptr);
+
+  const bool lhs_tiled = is_tiled_operand(lhs_layout);
+  const bool rhs_tiled = is_tiled_operand(rhs_layout);
+  SrcT* smem_lhs = smem;
+  SrcT* smem_rhs = lhs_tiled ? (smem + kTiledElemTileElements) : smem;
+
+  const long long dst_fast_extent = out_layout.extents[0];
+  const long long src_fast_extent = out_layout.extents[1];
+  const long long out_s1 = out_layout.strides[1];
+  const long long lhs_s0 = lhs_layout.strides[0];
+  const long long lhs_s1 = lhs_layout.strides[1];
+  const long long rhs_s0 = rhs_layout.strides[0];
+  const long long rhs_s1 = rhs_layout.strides[1];
+
+  long long out_batch_base;
+  long long lhs_batch_base;
+  long long rhs_batch_base;
+  tiled_batch_offsets3(out_layout, lhs_layout, rhs_layout, &out_batch_base, &lhs_batch_base,
+                       &rhs_batch_base);
+
+  const int tx = static_cast<int>(threadIdx.x);
+  const int ty = static_cast<int>(threadIdx.y);
+  const long long tile_dst_fast = static_cast<long long>(blockIdx.x) * kTiledElemTile;
+  const long long tile_src_fast = static_cast<long long>(blockIdx.y) * kTiledElemTile;
+  const long long load_src_fast = tile_src_fast + tx;
+
+#pragma unroll
+  for (int row = ty; row < kTiledElemTile; row += kTiledElemBlockRows) {
+    const long long dst_fast = tile_dst_fast + row;
+    if (dst_fast < dst_fast_extent && load_src_fast < src_fast_extent) {
+      if (lhs_tiled) {
+        smem_lhs[row * kTiledElemPitch + tx] =
+            lhs[lhs_batch_base + dst_fast * lhs_s0 + load_src_fast];
+      }
+      if (rhs_tiled) {
+        smem_rhs[row * kTiledElemPitch + tx] =
+            rhs[rhs_batch_base + dst_fast * rhs_s0 + load_src_fast];
+      }
+    }
+  }
+
+  __syncthreads();
+
+  const long long store_dst_fast = tile_dst_fast + tx;
+#pragma unroll
+  for (int row = ty; row < kTiledElemTile; row += kTiledElemBlockRows) {
+    const long long src_fast = tile_src_fast + row;
+    if (store_dst_fast < dst_fast_extent && src_fast < src_fast_extent) {
+      const SrcT l = lhs_tiled
+                         ? smem_lhs[tx * kTiledElemPitch + row]
+                         : lhs[lhs_batch_base + store_dst_fast * lhs_s0 + src_fast * lhs_s1];
+      const SrcT r = rhs_tiled
+                         ? smem_rhs[tx * kTiledElemPitch + row]
+                         : rhs[rhs_batch_base + store_dst_fast * rhs_s0 + src_fast * rhs_s1];
+      const long long o = out_batch_base + store_dst_fast + src_fast * out_s1;
+      out[o] = f(l, r);
+    }
+  }
+}
+
+__device__ __forceinline__ void tiled_strided_binary_dispatch(
+    void* out, const void* lhs, const void* rhs, const t4a_cuda_layout& out_layout,
+    const t4a_cuda_layout& lhs_layout, const t4a_cuda_layout& rhs_layout, int dtype, int op,
+    unsigned int* err) {
+  switch (dtype) {
+    case T4A_CUDA_F32:
+      tiled_strided_binary_apply<float, float>(
+          out, lhs, rhs, out_layout, lhs_layout, rhs_layout,
+          [op](float l, float r) { return strided_binary_float<float>(op, l, r); });
+      break;
+    case T4A_CUDA_F64:
+      tiled_strided_binary_apply<double, double>(
+          out, lhs, rhs, out_layout, lhs_layout, rhs_layout,
+          [op](double l, double r) { return strided_binary_float<double>(op, l, r); });
+      break;
+    case T4A_CUDA_I32:
+      tiled_strided_binary_apply<int, int>(
+          out, lhs, rhs, out_layout, lhs_layout, rhs_layout,
+          [op, err](int x, int y) { return strided_binary_int<int>(op, x, y, err); });
+      break;
+    case T4A_CUDA_I64:
+      tiled_strided_binary_apply<long long, long long>(
+          out, lhs, rhs, out_layout, lhs_layout, rhs_layout,
+          [op, err](long long x, long long y) {
+            return strided_binary_int<long long>(op, x, y, err);
+          });
+      break;
+    case T4A_CUDA_C32:
+      tiled_strided_binary_apply<t4a_cuda_c32, t4a_cuda_c32>(
+          out, lhs, rhs, out_layout, lhs_layout, rhs_layout,
+          [op](t4a_cuda_c32 l, t4a_cuda_c32 r) { return strided_binary_complex(op, l, r); });
+      break;
+    case T4A_CUDA_C64:
+      tiled_strided_binary_apply<t4a_cuda_c64, t4a_cuda_c64>(
+          out, lhs, rhs, out_layout, lhs_layout, rhs_layout,
+          [op](t4a_cuda_c64 l, t4a_cuda_c64 r) { return strided_binary_complex(op, l, r); });
+      break;
+    default:
+      break;
+  }
+}
+
+__device__ __forceinline__ void tiled_strided_compare_dispatch(
+    void* out, const void* lhs, const void* rhs, const t4a_cuda_layout& out_layout,
+    const t4a_cuda_layout& lhs_layout, const t4a_cuda_layout& rhs_layout, int dtype, int cmp) {
+  switch (dtype) {
+    case T4A_CUDA_F32:
+      tiled_strided_binary_apply<unsigned char, float>(
+          out, lhs, rhs, out_layout, lhs_layout, rhs_layout,
+          [cmp](float l, float r) -> unsigned char { return compare_value<float>(cmp, l, r) ? 1u : 0u; });
+      break;
+    case T4A_CUDA_F64:
+      tiled_strided_binary_apply<unsigned char, double>(
+          out, lhs, rhs, out_layout, lhs_layout, rhs_layout,
+          [cmp](double l, double r) -> unsigned char {
+            return compare_value<double>(cmp, l, r) ? 1u : 0u;
+          });
+      break;
+    case T4A_CUDA_I32:
+      tiled_strided_binary_apply<unsigned char, int>(
+          out, lhs, rhs, out_layout, lhs_layout, rhs_layout,
+          [cmp](int l, int r) -> unsigned char { return compare_value<int>(cmp, l, r) ? 1u : 0u; });
+      break;
+    case T4A_CUDA_I64:
+      tiled_strided_binary_apply<unsigned char, long long>(
+          out, lhs, rhs, out_layout, lhs_layout, rhs_layout,
+          [cmp](long long l, long long r) -> unsigned char {
+            return compare_value<long long>(cmp, l, r) ? 1u : 0u;
+          });
+      break;
+    default:
+      break;
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ void tiled_strided_select_apply(
+    void* out_ptr, const void* pred_ptr, const void* true_ptr, const void* false_ptr,
+    const t4a_cuda_layout& out_layout, const t4a_cuda_layout& pred_layout,
+    const t4a_cuda_layout& true_layout, const t4a_cuda_layout& false_layout) {
+  extern __shared__ unsigned char t4a_cuda_tiled_elem_shared[];
+  T* smem_true = reinterpret_cast<T*>(t4a_cuda_tiled_elem_shared);
+  const bool true_tiled = is_tiled_operand(true_layout);
+  const bool false_tiled = is_tiled_operand(false_layout);
+  const bool pred_tiled = is_tiled_operand(pred_layout);
+  T* smem_false = true_tiled ? (smem_true + kTiledElemTileElements) : smem_true;
+  const int value_tiles = (true_tiled ? 1 : 0) + (false_tiled ? 1 : 0);
+  unsigned char* smem_pred =
+      t4a_cuda_tiled_elem_shared + value_tiles * kTiledElemTileElements * static_cast<int>(sizeof(T));
+
+  T* out = static_cast<T*>(out_ptr);
+  const unsigned char* pred = static_cast<const unsigned char*>(pred_ptr);
+  const T* on_true = static_cast<const T*>(true_ptr);
+  const T* on_false = static_cast<const T*>(false_ptr);
+
+  const long long dst_fast_extent = out_layout.extents[0];
+  const long long src_fast_extent = out_layout.extents[1];
+  const long long out_s1 = out_layout.strides[1];
+  const long long pred_s0 = pred_layout.strides[0];
+  const long long pred_s1 = pred_layout.strides[1];
+  const long long true_s0 = true_layout.strides[0];
+  const long long true_s1 = true_layout.strides[1];
+  const long long false_s0 = false_layout.strides[0];
+  const long long false_s1 = false_layout.strides[1];
+
+  long long out_batch_base;
+  long long pred_batch_base;
+  long long true_batch_base;
+  long long false_batch_base;
+  tiled_batch_offsets4(out_layout, pred_layout, true_layout, false_layout, &out_batch_base,
+                       &pred_batch_base, &true_batch_base, &false_batch_base);
+
+  const int tx = static_cast<int>(threadIdx.x);
+  const int ty = static_cast<int>(threadIdx.y);
+  const long long tile_dst_fast = static_cast<long long>(blockIdx.x) * kTiledElemTile;
+  const long long tile_src_fast = static_cast<long long>(blockIdx.y) * kTiledElemTile;
+  const long long load_src_fast = tile_src_fast + tx;
+
+#pragma unroll
+  for (int row = ty; row < kTiledElemTile; row += kTiledElemBlockRows) {
+    const long long dst_fast = tile_dst_fast + row;
+    if (dst_fast < dst_fast_extent && load_src_fast < src_fast_extent) {
+      if (pred_tiled) {
+        smem_pred[row * kTiledElemPitch + tx] =
+            pred[pred_batch_base + dst_fast * pred_s0 + load_src_fast];
+      }
+      if (true_tiled) {
+        smem_true[row * kTiledElemPitch + tx] =
+            on_true[true_batch_base + dst_fast * true_s0 + load_src_fast];
+      }
+      if (false_tiled) {
+        smem_false[row * kTiledElemPitch + tx] =
+            on_false[false_batch_base + dst_fast * false_s0 + load_src_fast];
+      }
+    }
+  }
+
+  __syncthreads();
+
+  const long long store_dst_fast = tile_dst_fast + tx;
+#pragma unroll
+  for (int row = ty; row < kTiledElemTile; row += kTiledElemBlockRows) {
+    const long long src_fast = tile_src_fast + row;
+    if (store_dst_fast < dst_fast_extent && src_fast < src_fast_extent) {
+      const unsigned char p =
+          pred_tiled ? smem_pred[tx * kTiledElemPitch + row]
+                     : pred[pred_batch_base + store_dst_fast * pred_s0 + src_fast * pred_s1];
+      const T t =
+          true_tiled ? smem_true[tx * kTiledElemPitch + row]
+                     : on_true[true_batch_base + store_dst_fast * true_s0 + src_fast * true_s1];
+      const T f =
+          false_tiled ? smem_false[tx * kTiledElemPitch + row]
+                      : on_false[false_batch_base + store_dst_fast * false_s0 + src_fast * false_s1];
+      const long long o = out_batch_base + store_dst_fast + src_fast * out_s1;
+      out[o] = p != 0 ? t : f;
+    }
+  }
+}
+
+__device__ __forceinline__ void tiled_strided_select_dispatch(
+    void* out, const void* pred, const void* on_true, const void* on_false,
+    const t4a_cuda_layout& out_layout, const t4a_cuda_layout& pred_layout,
+    const t4a_cuda_layout& true_layout, const t4a_cuda_layout& false_layout, int dtype) {
+  switch (dtype) {
+    case T4A_CUDA_F32:
+      tiled_strided_select_apply<float>(out, pred, on_true, on_false, out_layout, pred_layout,
+                                        true_layout, false_layout);
+      break;
+    case T4A_CUDA_F64:
+      tiled_strided_select_apply<double>(out, pred, on_true, on_false, out_layout, pred_layout,
+                                         true_layout, false_layout);
+      break;
+    case T4A_CUDA_I32:
+      tiled_strided_select_apply<int>(out, pred, on_true, on_false, out_layout, pred_layout,
+                                      true_layout, false_layout);
+      break;
+    case T4A_CUDA_I64:
+      tiled_strided_select_apply<long long>(out, pred, on_true, on_false, out_layout, pred_layout,
+                                            true_layout, false_layout);
+      break;
+    default:
+      break;
+  }
+}
+
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(256) t4a_cuda_tiled_strided_unary(
+    void* out, const void* in, t4a_cuda_layout out_layout, t4a_cuda_layout in_layout,
+    int dst_dtype, int src_dtype, int op) {
+  tiled_strided_unary_body(out, in, out_layout, in_layout, dst_dtype, src_dtype, op);
+}
+
+extern "C" __global__ void __launch_bounds__(256) t4a_cuda_tiled_strided_binary(
+    void* out, const void* lhs, const void* rhs, t4a_cuda_layout out_layout,
+    t4a_cuda_layout lhs_layout, t4a_cuda_layout rhs_layout, int dtype, int op, unsigned int* err) {
+  tiled_strided_binary_dispatch(out, lhs, rhs, out_layout, lhs_layout, rhs_layout, dtype, op, err);
+}
+
+extern "C" __global__ void __launch_bounds__(256) t4a_cuda_tiled_strided_compare(
+    void* out, const void* lhs, const void* rhs, t4a_cuda_layout out_layout,
+    t4a_cuda_layout lhs_layout, t4a_cuda_layout rhs_layout, int dtype, int cmp) {
+  tiled_strided_compare_dispatch(out, lhs, rhs, out_layout, lhs_layout, rhs_layout, dtype, cmp);
+}
+
+extern "C" __global__ void __launch_bounds__(256) t4a_cuda_tiled_strided_select(
+    void* out, const void* pred, const void* on_true, const void* on_false,
+    t4a_cuda_layout out_layout, t4a_cuda_layout pred_layout, t4a_cuda_layout true_layout,
+    t4a_cuda_layout false_layout, int dtype) {
+  tiled_strided_select_dispatch(out, pred, on_true, on_false, out_layout, pred_layout, true_layout,
+                                false_layout, dtype);
 }

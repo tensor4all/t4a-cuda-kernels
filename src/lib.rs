@@ -145,9 +145,17 @@ pub mod source {
 /// device memory, selected through [`RankVariant`].
 pub const MAX_RANK: usize = 25;
 /// Version of the C ABI described by this crate.
-pub const ABI_REVISION: u32 = 16;
+pub const ABI_REVISION: u32 = 17;
 /// Threads per block for the flat (element-wise) entries.
 pub const FLAT_BLOCK: u32 = 256;
+/// Tile side length of the revision-17 tiled shared-memory strided elementwise entries.
+pub const TILED_ELEMENTWISE_TILE: u32 = 32;
+/// Thread rows per block (`block.y`) of the revision-17 tiled shared-memory strided elementwise
+/// entries (`block = [TILED_ELEMENTWISE_TILE, TILED_ELEMENTWISE_BLOCK_ROWS, 1]`).
+pub const TILED_ELEMENTWISE_BLOCK_ROWS: u32 = 8;
+/// Shared-memory row padding of the revision-17 tiled shared-memory strided elementwise entries
+/// (`pitch = TILED_ELEMENTWISE_TILE + TILED_ELEMENTWISE_PADDING`).
+pub const TILED_ELEMENTWISE_PADDING: u32 = 1;
 /// Lanes per block for the plane-reduction entries: one 32-lane plane per block.
 pub const PLANE_BLOCK: u32 = 32;
 /// Largest block count for grid dimensions y and z.
@@ -592,10 +600,14 @@ pub enum Entry {
     StridedBinary,
     StridedCompare,
     StridedSelect,
+    TiledStridedUnary,
+    TiledStridedBinary,
+    TiledStridedCompare,
+    TiledStridedSelect,
 }
 
 impl Entry {
-    pub const ALL: [Entry; 62] = [
+    pub const ALL: [Entry; 66] = [
         Entry::FillZero,
         Entry::FillZeroView,
         Entry::CopyExact,
@@ -658,6 +670,10 @@ impl Entry {
         Entry::StridedBinary,
         Entry::StridedCompare,
         Entry::StridedSelect,
+        Entry::TiledStridedUnary,
+        Entry::TiledStridedBinary,
+        Entry::TiledStridedCompare,
+        Entry::TiledStridedSelect,
     ];
 
     /// Exported CUDA symbol; equal to the name documented in the ABI.
@@ -725,6 +741,10 @@ impl Entry {
             Entry::StridedBinary => "t4a_cuda_strided_binary",
             Entry::StridedCompare => "t4a_cuda_strided_compare",
             Entry::StridedSelect => "t4a_cuda_strided_select",
+            Entry::TiledStridedUnary => "t4a_cuda_tiled_strided_unary",
+            Entry::TiledStridedBinary => "t4a_cuda_tiled_strided_binary",
+            Entry::TiledStridedCompare => "t4a_cuda_tiled_strided_compare",
+            Entry::TiledStridedSelect => "t4a_cuda_tiled_strided_select",
         }
     }
 
@@ -761,6 +781,8 @@ impl Entry {
             | Entry::CombinedStrided
             | Entry::StridedUnary
             | Entry::StridedBinary
+            | Entry::TiledStridedUnary
+            | Entry::TiledStridedBinary
             | Entry::MatrixAdjoint
             | Entry::HouseholderExplicitV
             | Entry::IdentityShifted
@@ -772,9 +794,12 @@ impl Entry {
                 DType::C32,
                 DType::C64,
             ],
-            Entry::Compare | Entry::Select | Entry::StridedCompare | Entry::StridedSelect => {
-                &[DType::F32, DType::F64, DType::I32, DType::I64]
-            }
+            Entry::Compare
+            | Entry::Select
+            | Entry::StridedCompare
+            | Entry::StridedSelect
+            | Entry::TiledStridedCompare
+            | Entry::TiledStridedSelect => &[DType::F32, DType::F64, DType::I32, DType::I64],
             Entry::Clamp => &[DType::F32, DType::F64],
             Entry::QrPhase | Entry::QrApplyPhase | Entry::LuExtractOutputs | Entry::LuParity => {
                 &[DType::F32, DType::F64, DType::C32, DType::C64]
@@ -2297,6 +2322,217 @@ pub fn plan_strided_select<'a>(
     on_true.check_span(true_len, dtype.size())?;
     on_false.check_span(false_len, dtype.size())?;
     Ok(flat_launch(out.element_count()?)?.with_variant(&[out, pred, on_true, on_false], &[]))
+}
+
+// --- revision 17: tiled shared-memory strided elementwise --------------------
+
+/// Whether `layout` is staged through shared memory by the tiled strided
+/// elementwise entries: axis 1 is unit-stride while axis 0 is not.
+fn is_tiled_strided_operand(layout: LayoutRef<'_>) -> bool {
+    layout.rank() >= 2 && layout.strides()[0] != 1 && layout.strides()[1] == 1
+}
+
+/// Dynamic shared-memory bytes for one `32 x (32 + 1)` tile of elements of size
+/// `element_size`.
+fn tiled_elementwise_tile_bytes(element_size: usize) -> Result<u64, Error> {
+    let pitch = u64::from(TILED_ELEMENTWISE_TILE) + u64::from(TILED_ELEMENTWISE_PADDING);
+    u64::from(TILED_ELEMENTWISE_TILE)
+        .checked_mul(pitch)
+        .and_then(|elements| elements.checked_mul(element_size as u64))
+        .ok_or(Error::Overflow)
+}
+
+/// Validate rank/stride preconditions common to the tiled strided elementwise
+/// entries and derive the 3D tiled launch geometry.
+fn tiled_elementwise_launch(out: LayoutRef<'_>, shared_bytes: u64) -> Result<Launch, Error> {
+    if shared_bytes > DEFAULT_SHARED_BYTES {
+        return Err(Error::LaunchLimit);
+    }
+    let count = out.element_count()?;
+    let batches = extent_product(&out.extents()[2..])?;
+    if count == 0 {
+        return Ok(Launch {
+            grid: [0, 0, 0],
+            block: [TILED_ELEMENTWISE_TILE, TILED_ELEMENTWISE_BLOCK_ROWS, 1],
+            shared_bytes: 0,
+            variant: RankVariant::Fast,
+        });
+    }
+    let grid_x = div_ceil_u32(out.extents()[0], TILED_ELEMENTWISE_TILE)?;
+    let grid_y = div_ceil_u32(out.extents()[1], TILED_ELEMENTWISE_TILE)?;
+    let grid_z = u32::try_from(batches).map_err(|_| Error::LaunchLimit)?;
+    if grid_x > MAX_GRID_X || grid_y > MAX_GRID_YZ || grid_z > MAX_GRID_YZ {
+        return Err(Error::LaunchLimit);
+    }
+    Ok(Launch {
+        grid: [grid_x, grid_y, grid_z],
+        block: [TILED_ELEMENTWISE_TILE, TILED_ELEMENTWISE_BLOCK_ROWS, 1],
+        shared_bytes: u32::try_from(shared_bytes).map_err(|_| Error::Overflow)?,
+        variant: RankVariant::Fast,
+    })
+}
+
+fn check_tiled_strided_domain(out: LayoutRef<'_>, operands: &[LayoutRef<'_>]) -> Result<(), Error> {
+    require_destination(out)?;
+    require_same_extents(out, operands)?;
+    let rank = out.rank() as usize;
+    if !(2..=MAX_RANK).contains(&rank) {
+        return Err(Error::RankOutOfRange);
+    }
+    if out.strides()[0] != 1 {
+        return Err(Error::NotCompact);
+    }
+    Ok(())
+}
+
+/// Plan [`Entry::TiledStridedUnary`]: [`plan_strided_unary`]'s operation staged
+/// through shared memory along `(axis 0, axis 1)`.
+///
+/// Requires `2 <= rank <= MAX_RANK`, `out.strides()[0] == 1` (coalesced write),
+/// and `input.strides()[0] != 1 && input.strides()[1] == 1` (coalesced tiled
+/// read). Output is bit-identical to [`Entry::StridedUnary`] and
+/// [`Entry::Unary`] for every supported `(op, dst, src)` triple.
+pub fn plan_tiled_strided_unary<'a>(
+    op: UnaryOp,
+    dst: DType,
+    src: DType,
+    out: impl Into<LayoutRef<'a>>,
+    out_len: i64,
+    input: impl Into<LayoutRef<'a>>,
+    in_len: i64,
+) -> Result<Launch, Error> {
+    let out = out.into();
+    let input = input.into();
+
+    if !op.accepts(dst, src) {
+        return Err(Error::UnsupportedOp);
+    }
+    check_tiled_strided_domain(out, &[input])?;
+    if !is_tiled_strided_operand(input) {
+        return Err(Error::InvalidTransposeConfig);
+    }
+    out.check_span(out_len, dst.size())?;
+    input.check_span(in_len, src.size())?;
+    let shared_bytes = tiled_elementwise_tile_bytes(src.size())?;
+    tiled_elementwise_launch(out, shared_bytes)
+}
+
+/// Plan [`Entry::TiledStridedBinary`]: [`plan_strided_binary`]'s operation with
+/// shared-memory tiling along `(axis 0, axis 1)`.
+///
+/// Requires `2 <= rank <= MAX_RANK`, `out.strides()[0] == 1`, and at least one
+/// operand with `strides[0] != 1 && strides[1] == 1`. Each such operand is
+/// staged through dynamic shared memory; an operand that does not match (such
+/// as a compact or broadcast operand) is read directly during the write phase
+/// and consumes no shared memory. Output and checked status flags are
+/// bit-identical to [`Entry::StridedBinary`].
+#[allow(clippy::too_many_arguments)]
+pub fn plan_tiled_strided_binary<'a>(
+    op: StridedBinaryOp,
+    dtype: DType,
+    out: impl Into<LayoutRef<'a>>,
+    out_len: i64,
+    lhs: impl Into<LayoutRef<'a>>,
+    lhs_len: i64,
+    rhs: impl Into<LayoutRef<'a>>,
+    rhs_len: i64,
+) -> Result<Launch, Error> {
+    let out = out.into();
+    let lhs = lhs.into();
+    let rhs = rhs.into();
+
+    if !op.accepts(dtype) {
+        return Err(Error::UnsupportedOp);
+    }
+    check_tiled_strided_domain(out, &[lhs, rhs])?;
+    let tiles =
+        u64::from(is_tiled_strided_operand(lhs)) + u64::from(is_tiled_strided_operand(rhs));
+    if tiles == 0 {
+        return Err(Error::InvalidTransposeConfig);
+    }
+    out.check_span(out_len, dtype.size())?;
+    lhs.check_span(lhs_len, dtype.size())?;
+    rhs.check_span(rhs_len, dtype.size())?;
+    let shared_bytes = tiles
+        .checked_mul(tiled_elementwise_tile_bytes(dtype.size())?)
+        .ok_or(Error::Overflow)?;
+    tiled_elementwise_launch(out, shared_bytes)
+}
+
+/// Plan [`Entry::TiledStridedCompare`]: [`plan_strided_compare`]'s predicate
+/// with shared-memory tiling along `(axis 0, axis 1)`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_tiled_strided_compare<'a>(
+    op: CompareOp,
+    dtype: DType,
+    out: impl Into<LayoutRef<'a>>,
+    out_len: i64,
+    lhs: impl Into<LayoutRef<'a>>,
+    lhs_len: i64,
+    rhs: impl Into<LayoutRef<'a>>,
+    rhs_len: i64,
+) -> Result<Launch, Error> {
+    let _ = op;
+    let out = out.into();
+    let lhs = lhs.into();
+    let rhs = rhs.into();
+
+    check_dtype(Entry::TiledStridedCompare, dtype)?;
+    check_tiled_strided_domain(out, &[lhs, rhs])?;
+    let tiles =
+        u64::from(is_tiled_strided_operand(lhs)) + u64::from(is_tiled_strided_operand(rhs));
+    if tiles == 0 {
+        return Err(Error::InvalidTransposeConfig);
+    }
+    out.check_span(out_len, DType::Bool.size())?;
+    lhs.check_span(lhs_len, dtype.size())?;
+    rhs.check_span(rhs_len, dtype.size())?;
+    let shared_bytes = tiles
+        .checked_mul(tiled_elementwise_tile_bytes(dtype.size())?)
+        .ok_or(Error::Overflow)?;
+    tiled_elementwise_launch(out, shared_bytes)
+}
+
+/// Plan [`Entry::TiledStridedSelect`]: [`plan_strided_select`]'s selection with
+/// shared-memory tiling along `(axis 0, axis 1)`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_tiled_strided_select<'a>(
+    dtype: DType,
+    out: impl Into<LayoutRef<'a>>,
+    out_len: i64,
+    pred: impl Into<LayoutRef<'a>>,
+    pred_len: i64,
+    on_true: impl Into<LayoutRef<'a>>,
+    true_len: i64,
+    on_false: impl Into<LayoutRef<'a>>,
+    false_len: i64,
+) -> Result<Launch, Error> {
+    let out = out.into();
+    let pred = pred.into();
+    let on_true = on_true.into();
+    let on_false = on_false.into();
+
+    check_dtype(Entry::TiledStridedSelect, dtype)?;
+    check_tiled_strided_domain(out, &[pred, on_true, on_false])?;
+    let pred_tiled = is_tiled_strided_operand(pred);
+    let true_tiled = is_tiled_strided_operand(on_true);
+    let false_tiled = is_tiled_strided_operand(on_false);
+    if !pred_tiled && !true_tiled && !false_tiled {
+        return Err(Error::InvalidTransposeConfig);
+    }
+    out.check_span(out_len, dtype.size())?;
+    pred.check_span(pred_len, DType::Bool.size())?;
+    on_true.check_span(true_len, dtype.size())?;
+    on_false.check_span(false_len, dtype.size())?;
+    let value_tiles = u64::from(true_tiled) + u64::from(false_tiled);
+    let value_bytes = value_tiles
+        .checked_mul(tiled_elementwise_tile_bytes(dtype.size())?)
+        .ok_or(Error::Overflow)?;
+    let pred_bytes = u64::from(pred_tiled)
+        .checked_mul(tiled_elementwise_tile_bytes(DType::Bool.size())?)
+        .ok_or(Error::Overflow)?;
+    let shared_bytes = value_bytes.checked_add(pred_bytes).ok_or(Error::Overflow)?;
+    tiled_elementwise_launch(out, shared_bytes)
 }
 
 // --- revision 7: linalg auxiliaries -----------------------------------------

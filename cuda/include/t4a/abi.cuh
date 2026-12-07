@@ -16,7 +16,13 @@
 #endif
 
 #define T4A_CUDA_MAX_RANK 25
-#define T4A_CUDA_ABI_REVISION 16
+#define T4A_CUDA_ABI_REVISION 17
+
+// Tile geometry of the revision-17 tiled shared-memory strided elementwise
+// entries (t4a_cuda_tiled_strided_{unary,binary,compare,select}).
+#define T4A_CUDA_TILED_ELEMENTWISE_TILE 32
+#define T4A_CUDA_TILED_ELEMENTWISE_BLOCK_ROWS 8
+#define T4A_CUDA_TILED_ELEMENTWISE_PADDING 1
 
 static_assert(sizeof(int) == 4, "the C ABI requires 32-bit int");
 static_assert(sizeof(long long) == 8, "the C ABI requires 64-bit long long");

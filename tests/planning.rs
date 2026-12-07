@@ -3110,6 +3110,10 @@ fn every_pinned_tenferro_cuda_kernel_resolves_to_an_entry() {
         "t4a_cuda_strided_binary",
         "t4a_cuda_strided_compare",
         "t4a_cuda_strided_select",
+        "t4a_cuda_tiled_strided_unary",
+        "t4a_cuda_tiled_strided_binary",
+        "t4a_cuda_tiled_strided_compare",
+        "t4a_cuda_tiled_strided_select",
     ];
     for entry in Entry::ALL {
         let name = entry.name();
@@ -4204,7 +4208,7 @@ fn revision_15_layout_taking_elementwise_planners() {
 #[test]
 fn the_rank_cap_is_25_and_the_mirror_is_416_bytes() {
     assert_eq!(MAX_RANK, 25);
-    assert_eq!(ABI_REVISION, 16);
+    assert_eq!(ABI_REVISION, 17);
     assert_eq!(std::mem::size_of::<CLayout>(), 16 + 2 * 8 * 25);
     // One by-value layout plus the largest sibling must fit the 4 KiB parameter limit.
     assert!(4 * std::mem::size_of::<CLayout>() < 4096);
@@ -4249,4 +4253,665 @@ fn rank_26_is_refused_and_the_message_names_the_cap() {
         RankVariant::select(&[at_cap.as_ref()], &[]),
         RankVariant::Fast
     );
+}
+
+// --- ABI revision 17: tiled shared-memory strided elementwise ----------------
+
+#[test]
+fn tiled_elementwise_constants_match_the_c_header() {
+    use t4a_cuda_kernels::{
+        TILED_ELEMENTWISE_BLOCK_ROWS, TILED_ELEMENTWISE_PADDING, TILED_ELEMENTWISE_TILE,
+    };
+    let header = include_str!("../cuda/include/t4a/abi.cuh");
+    let parse_define = |name: &str| -> u32 {
+        header
+            .lines()
+            .find(|line| line.starts_with(&format!("#define {name} ")))
+            .unwrap_or_else(|| panic!("missing #define {name}"))
+            .rsplit(' ')
+            .next()
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap()
+    };
+    assert_eq!(
+        parse_define("T4A_CUDA_TILED_ELEMENTWISE_TILE"),
+        TILED_ELEMENTWISE_TILE
+    );
+    assert_eq!(
+        parse_define("T4A_CUDA_TILED_ELEMENTWISE_BLOCK_ROWS"),
+        TILED_ELEMENTWISE_BLOCK_ROWS
+    );
+    assert_eq!(
+        parse_define("T4A_CUDA_TILED_ELEMENTWISE_PADDING"),
+        TILED_ELEMENTWISE_PADDING
+    );
+}
+
+#[test]
+fn revision_17_tiled_strided_elementwise_planners() {
+    use t4a_cuda_kernels::{
+        plan_tiled_strided_binary, plan_tiled_strided_compare, plan_tiled_strided_select,
+        plan_tiled_strided_unary, CompareOp, StridedBinaryOp, UnaryOp,
+        TILED_ELEMENTWISE_BLOCK_ROWS, TILED_ELEMENTWISE_PADDING, TILED_ELEMENTWISE_TILE,
+    };
+
+    let tile_elements = TILED_ELEMENTWISE_TILE * (TILED_ELEMENTWISE_TILE + TILED_ELEMENTWISE_PADDING);
+    assert_eq!(tile_elements, 32 * 33);
+
+    // 1024 x 1024 transposed f64 (tenferro-rs#2973 benchmark geometry).
+    let out = Layout::compact(&[1024, 1024]).unwrap();
+    let transposed = Layout::new(&[1024, 1024], &[1024, 1], 0).unwrap();
+    let compact = Layout::compact(&[1024, 1024]).unwrap();
+    let scalar_broadcast = Layout::new(&[1024, 1024], &[0, 0], 0).unwrap();
+    let len = 1024 * 1024;
+
+    let unary = plan_tiled_strided_unary(
+        UnaryOp::Exp,
+        DType::F64,
+        DType::F64,
+        &out,
+        len,
+        &transposed,
+        len,
+    )
+    .unwrap();
+    assert_eq!(unary.grid, [32, 32, 1]);
+    assert_eq!(
+        unary.block,
+        [TILED_ELEMENTWISE_TILE, TILED_ELEMENTWISE_BLOCK_ROWS, 1]
+    );
+    assert_eq!(unary.shared_bytes, tile_elements * 8);
+    assert_eq!(unary.variant, RankVariant::Fast);
+
+    // Complex Abs stages the wider C64 input in shared memory and writes F64.
+    let abs_c64 = plan_tiled_strided_unary(
+        UnaryOp::Abs,
+        DType::F64,
+        DType::C64,
+        &out,
+        len,
+        &transposed,
+        len,
+    )
+    .unwrap();
+    assert_eq!(abs_c64.shared_bytes, tile_elements * 16);
+
+    // Binary: two transposed operands take two tiles; one transposed + one compact/scalar takes one.
+    let bin_both = plan_tiled_strided_binary(
+        StridedBinaryOp::Add,
+        DType::F64,
+        &out,
+        len,
+        &transposed,
+        len,
+        &transposed,
+        len,
+    )
+    .unwrap();
+    assert_eq!(bin_both.grid, [32, 32, 1]);
+    assert_eq!(bin_both.shared_bytes, 2 * tile_elements * 8);
+
+    let bin_c64 = plan_tiled_strided_binary(
+        StridedBinaryOp::Mul,
+        DType::C64,
+        &out,
+        len,
+        &transposed,
+        len,
+        &transposed,
+        len,
+    )
+    .unwrap();
+    assert_eq!(bin_c64.shared_bytes, 2 * tile_elements * 16);
+    assert!(u64::from(bin_c64.shared_bytes) <= DEFAULT_SHARED_BYTES);
+
+    let bin_lhs_only = plan_tiled_strided_binary(
+        StridedBinaryOp::Sub,
+        DType::F64,
+        &out,
+        len,
+        &transposed,
+        len,
+        &compact,
+        len,
+    )
+    .unwrap();
+    assert_eq!(bin_lhs_only.shared_bytes, tile_elements * 8);
+
+    let bin_rhs_only = plan_tiled_strided_binary(
+        StridedBinaryOp::Pow,
+        DType::F64,
+        &out,
+        len,
+        &scalar_broadcast,
+        1,
+        &transposed,
+        len,
+    )
+    .unwrap();
+    assert_eq!(bin_rhs_only.shared_bytes, tile_elements * 8);
+
+    // Compare and Select shared-memory sizing across tiled/direct combinations.
+    let cmp_one = plan_tiled_strided_compare(
+        CompareOp::Lt,
+        DType::F32,
+        &out,
+        len,
+        &transposed,
+        len,
+        &compact,
+        len,
+    )
+    .unwrap();
+    assert_eq!(cmp_one.shared_bytes, tile_elements * 4);
+    let cmp_two = plan_tiled_strided_compare(
+        CompareOp::Ge,
+        DType::I64,
+        &out,
+        len,
+        &transposed,
+        len,
+        &transposed,
+        len,
+    )
+    .unwrap();
+    assert_eq!(cmp_two.shared_bytes, 2 * tile_elements * 8);
+
+    let sel_all = plan_tiled_strided_select(
+        DType::F64,
+        &out,
+        len,
+        &transposed,
+        len,
+        &transposed,
+        len,
+        &transposed,
+        len,
+    )
+    .unwrap();
+    assert_eq!(sel_all.shared_bytes, tile_elements * (2 * 8 + 1));
+    let sel_pred_only = plan_tiled_strided_select(
+        DType::F64,
+        &out,
+        len,
+        &transposed,
+        len,
+        &compact,
+        len,
+        &compact,
+        len,
+    )
+    .unwrap();
+    assert_eq!(sel_pred_only.shared_bytes, tile_elements);
+    let sel_true_only = plan_tiled_strided_select(
+        DType::I32,
+        &out,
+        len,
+        &compact,
+        len,
+        &transposed,
+        len,
+        &compact,
+        len,
+    )
+    .unwrap();
+    assert_eq!(sel_true_only.shared_bytes, tile_elements * 4);
+
+    // Batched non-multiple-of-32 geometry (rank 4).
+    let out4 = Layout::compact(&[67, 35, 3, 2]).unwrap();
+    let in4 = Layout::new(&[67, 35, 3, 2], &[35, 1, 67 * 35, 67 * 35 * 3], 0).unwrap();
+    let len4 = 67 * 35 * 6;
+    let plan4 = plan_tiled_strided_unary(
+        UnaryOp::Sin,
+        DType::F32,
+        DType::F32,
+        &out4,
+        len4,
+        &in4,
+        len4,
+    )
+    .unwrap();
+    assert_eq!(plan4.grid, [3, 2, 6]);
+    assert_eq!(plan4.shared_bytes, tile_elements * 4);
+
+    // Negative stride on axis 0 with stride 1 on axis 1 is accepted when in span.
+    let rev0 = Layout::new(&[10, 12], &[-12, 1], 9 * 12).unwrap();
+    let out_small = Layout::compact(&[10, 12]).unwrap();
+    assert!(plan_tiled_strided_unary(
+        UnaryOp::Neg,
+        DType::F64,
+        DType::F64,
+        &out_small,
+        120,
+        &rev0,
+        120,
+    )
+    .is_ok());
+    assert_eq!(
+        plan_tiled_strided_unary(
+            UnaryOp::Neg,
+            DType::F64,
+            DType::F64,
+            &out_small,
+            120,
+            &rev0,
+            119,
+        ),
+        Err(Error::OffsetOutOfSpan)
+    );
+
+    // Empty domain returns zero grid and zero shared bytes.
+    let empty_out = Layout::new(&[0, 32], &[1, 1], 0).unwrap();
+    let empty_in = Layout::new(&[0, 32], &[32, 1], 0).unwrap();
+    let empty_plan = plan_tiled_strided_unary(
+        UnaryOp::Neg,
+        DType::F64,
+        DType::F64,
+        &empty_out,
+        0,
+        &empty_in,
+        0,
+    )
+    .unwrap();
+    assert!(empty_plan.is_empty());
+    assert_eq!(empty_plan.shared_bytes, 0);
+
+    // Refusals: rank < 2, rank > MAX_RANK, non-unit out stride[0], no tiled operand, limits,
+    // unsupported op/dtype, broadcast destination, shape mismatch.
+    let r1 = Layout::compact(&[16]).unwrap();
+    assert_eq!(
+        plan_tiled_strided_unary(UnaryOp::Neg, DType::F32, DType::F32, &r1, 16, &r1, 16),
+        Err(Error::RankOutOfRange)
+    );
+    let r26_out = WideLayout::compact(vec![1; 26]).unwrap();
+    let mut r26_strides = vec![1i64; 26];
+    r26_strides[0] = 2;
+    let r26_in = WideLayout::new(vec![1; 26], r26_strides, 0).unwrap();
+    assert_eq!(
+        plan_tiled_strided_unary(
+            UnaryOp::Neg,
+            DType::F32,
+            DType::F32,
+            &r26_out,
+            1,
+            &r26_in,
+            1,
+        ),
+        Err(Error::RankOutOfRange)
+    );
+    assert_eq!(
+        plan_tiled_strided_unary(
+            UnaryOp::Neg,
+            DType::F64,
+            DType::F64,
+            &transposed,
+            len,
+            &transposed,
+            len,
+        ),
+        Err(Error::NotCompact)
+    );
+    assert_eq!(
+        plan_tiled_strided_unary(
+            UnaryOp::Neg,
+            DType::F64,
+            DType::F64,
+            &out,
+            len,
+            &compact,
+            len,
+        ),
+        Err(Error::InvalidTransposeConfig)
+    );
+    assert_eq!(
+        plan_tiled_strided_binary(
+            StridedBinaryOp::Add,
+            DType::F64,
+            &out,
+            len,
+            &compact,
+            len,
+            &compact,
+            len,
+        ),
+        Err(Error::InvalidTransposeConfig)
+    );
+    assert_eq!(
+        plan_tiled_strided_compare(
+            CompareOp::Eq,
+            DType::F64,
+            &out,
+            len,
+            &compact,
+            len,
+            &compact,
+            len,
+        ),
+        Err(Error::InvalidTransposeConfig)
+    );
+    assert_eq!(
+        plan_tiled_strided_select(
+            DType::F64,
+            &out,
+            len,
+            &compact,
+            len,
+            &compact,
+            len,
+            &compact,
+            len,
+        ),
+        Err(Error::InvalidTransposeConfig)
+    );
+    assert_eq!(
+        plan_tiled_strided_unary(
+            UnaryOp::Exp,
+            DType::I32,
+            DType::I32,
+            &out,
+            len,
+            &transposed,
+            len,
+        ),
+        Err(Error::UnsupportedOp)
+    );
+    assert_eq!(
+        plan_tiled_strided_binary(
+            StridedBinaryOp::Div,
+            DType::I64,
+            &out,
+            len,
+            &transposed,
+            len,
+            &transposed,
+            len,
+        ),
+        Err(Error::UnsupportedOp)
+    );
+    assert_eq!(
+        plan_tiled_strided_compare(
+            CompareOp::Lt,
+            DType::C64,
+            &out,
+            len,
+            &transposed,
+            len,
+            &transposed,
+            len,
+        ),
+        Err(Error::UnsupportedDType)
+    );
+    assert_eq!(
+        plan_tiled_strided_select(
+            DType::C32,
+            &out,
+            len,
+            &transposed,
+            len,
+            &transposed,
+            len,
+            &transposed,
+            len,
+        ),
+        Err(Error::UnsupportedDType)
+    );
+    let bcast_dst = Layout::new(&[4, 4], &[1, 0], 0).unwrap();
+    let t4 = Layout::new(&[4, 4], &[4, 1], 0).unwrap();
+    assert_eq!(
+        plan_tiled_strided_unary(
+            UnaryOp::Neg,
+            DType::F32,
+            DType::F32,
+            &bcast_dst,
+            16,
+            &t4,
+            16,
+        ),
+        Err(Error::BroadcastDestination)
+    );
+    let other_shape = Layout::new(&[3, 4], &[4, 1], 0).unwrap();
+    assert_eq!(
+        plan_tiled_strided_unary(
+            UnaryOp::Neg,
+            DType::F32,
+            DType::F32,
+            &Layout::compact(&[4, 4]).unwrap(),
+            16,
+            &other_shape,
+            12,
+        ),
+        Err(Error::ShapeMismatch)
+    );
+    // Hardware grid.y and grid.z caps (65535).
+    let too_tall_n = i64::from(t4a_cuda_kernels::MAX_GRID_YZ) * i64::from(TILED_ELEMENTWISE_TILE) + 1;
+    let wide_out = Layout::compact(&[2, too_tall_n]).unwrap();
+    let wide_in = Layout::new(&[2, too_tall_n], &[too_tall_n, 1], 0).unwrap();
+    assert_eq!(
+        plan_tiled_strided_unary(
+            UnaryOp::Neg,
+            DType::F32,
+            DType::F32,
+            &wide_out,
+            2 * too_tall_n,
+            &wide_in,
+            2 * too_tall_n,
+        ),
+        Err(Error::LaunchLimit)
+    );
+    let too_many_batches = i64::from(t4a_cuda_kernels::MAX_GRID_YZ) + 1;
+    let batch_out = Layout::compact(&[2, 2, too_many_batches]).unwrap();
+    let batch_in = Layout::new(&[2, 2, too_many_batches], &[2, 1, 4], 0).unwrap();
+    assert_eq!(
+        plan_tiled_strided_unary(
+            UnaryOp::Neg,
+            DType::F32,
+            DType::F32,
+            &batch_out,
+            4 * too_many_batches,
+            &batch_in,
+            4 * too_many_batches,
+        ),
+        Err(Error::LaunchLimit)
+    );
+
+    // Parameter block budget: select carries four by-value layouts + four pointers + int dtype.
+    let select_param_bytes = 4 * std::mem::size_of::<CLayout>() + 4 * 8 + 8;
+    assert!(select_param_bytes < 4096, "select params = {select_param_bytes}");
+}
+
+#[test]
+fn revision_17_tiled_strided_indexing_matches_generic_strided_decoder() {
+    use t4a_cuda_kernels::{
+        plan_tiled_strided_binary, StridedBinaryOp, TILED_ELEMENTWISE_BLOCK_ROWS,
+        TILED_ELEMENTWISE_PADDING, TILED_ELEMENTWISE_TILE,
+    };
+
+    let tile = TILED_ELEMENTWISE_TILE as usize;
+    let block_rows = TILED_ELEMENTWISE_BLOCK_ROWS as usize;
+    let pitch = tile + TILED_ELEMENTWISE_PADDING as usize;
+
+    let decode_generic = |flat: i64, layout: &Layout| -> i64 {
+        let mut f = flat;
+        let mut idx = layout.offset();
+        for (&ext, &strd) in layout.extents().iter().zip(layout.strides()) {
+            idx += (f % ext) * strd;
+            f /= ext;
+        }
+        idx
+    };
+
+    let batch_offset = |mut batch: u32, layout: &Layout| -> i64 {
+        let mut off = layout.offset();
+        for axis in 2..layout.rank() as usize {
+            let ext = layout.extents()[axis] as u32;
+            let coord = batch % ext;
+            batch /= ext;
+            off += i64::from(coord) * layout.strides()[axis];
+        }
+        off
+    };
+
+    let is_tiled = |l: &Layout| l.strides()[0] != 1 && l.strides()[1] == 1;
+
+    // Exercise square, partial-tile, single-row/col, batched, reordered 3D [2,1,0], padded,
+    // offset, reversed-axis-0, and broadcast-axis-0 combinations.
+    let cases: Vec<(Layout, i64, Layout, i64, Layout, i64)> = vec![
+        // Partial tile, both transposed.
+        (
+            Layout::compact(&[67, 53]).unwrap(),
+            67 * 53,
+            Layout::new(&[67, 53], &[53, 1], 0).unwrap(),
+            67 * 53,
+            Layout::new(&[67, 53], &[53, 1], 0).unwrap(),
+            67 * 53,
+        ),
+        // Single row / single column partial tiles.
+        (
+            Layout::compact(&[1, 35]).unwrap(),
+            35,
+            Layout::new(&[1, 35], &[35, 1], 0).unwrap(),
+            35,
+            Layout::compact(&[1, 35]).unwrap(),
+            35,
+        ),
+        (
+            Layout::compact(&[35, 1]).unwrap(),
+            35,
+            Layout::compact(&[35, 1]).unwrap(),
+            35,
+            Layout::new(&[35, 1], &[0, 1], 0).unwrap(),
+            1,
+        ),
+        // 4D batched, lhs transposed with offset + negative axis-0 stride, rhs scalar broadcast.
+        (
+            Layout::compact(&[19, 33, 2, 3]).unwrap(),
+            19 * 33 * 6,
+            Layout::new(&[19, 33, 2, 3], &[-33, 1, 19 * 33, 19 * 33 * 2], 18 * 33 + 5).unwrap(),
+            19 * 33 * 6 + 5,
+            Layout::new(&[19, 33, 2, 3], &[0, 0, 0, 0], 7).unwrap(),
+            8,
+        ),
+        // 3D [2, 1, 0] after swapping axis 1 and axis 2: out_strides = [1, A*B, A], in = [B*C, 1, C].
+        (
+            Layout::new(&[13, 37, 5], &[1, 13 * 5, 13], 0).unwrap(),
+            13 * 37 * 5,
+            Layout::new(&[13, 37, 5], &[5 * 37, 1, 37], 0).unwrap(),
+            13 * 37 * 5,
+            Layout::new(&[13, 37, 5], &[1, 13 * 5, 13], 0).unwrap(),
+            13 * 37 * 5,
+        ),
+    ];
+
+    for (out, out_len, lhs, lhs_len, rhs, rhs_len) in cases {
+        let launch = plan_tiled_strided_binary(
+            StridedBinaryOp::Add,
+            DType::F64,
+            &out,
+            out_len,
+            &lhs,
+            lhs_len,
+            &rhs,
+            rhs_len,
+        )
+        .unwrap();
+        let count = out.element_count().unwrap();
+        let mut expected = vec![None; out_len as usize];
+        for flat in 0..count {
+            let o = decode_generic(flat, &out) as usize;
+            let a = decode_generic(flat, &lhs);
+            let b = decode_generic(flat, &rhs);
+            assert!(expected[o].is_none(), "duplicate destination index {o}");
+            expected[o] = Some((a, b));
+        }
+
+        // Simulate the exact CUDA block/thread loop with sentinel-initialized shared memory.
+        let mut actual: Vec<Option<(i64, i64)>> = vec![None; out_len as usize];
+        let lhs_tiled = is_tiled(&lhs);
+        let rhs_tiled = is_tiled(&rhs);
+        let m = out.extents()[0];
+        let n = out.extents()[1];
+
+        for bz in 0..launch.grid[2] {
+            let out_base = batch_offset(bz, &out);
+            let lhs_base = batch_offset(bz, &lhs);
+            let rhs_base = batch_offset(bz, &rhs);
+            for by in 0..launch.grid[1] {
+                for bx in 0..launch.grid[0] {
+                    let tile_dst_fast = i64::from(bx) * tile as i64;
+                    let tile_src_fast = i64::from(by) * tile as i64;
+                    let mut smem_lhs: Vec<Option<i64>> = vec![None; tile * pitch];
+                    let mut smem_rhs: Vec<Option<i64>> = vec![None; tile * pitch];
+
+                    // Load phase.
+                    for ty in 0..block_rows {
+                        for tx in 0..tile {
+                            let load_src_fast = tile_src_fast + tx as i64;
+                            let mut row = ty;
+                            while row < tile {
+                                let dst_fast = tile_dst_fast + row as i64;
+                                if dst_fast < m && load_src_fast < n {
+                                    if lhs_tiled {
+                                        let idx =
+                                            lhs_base + dst_fast * lhs.strides()[0] + load_src_fast;
+                                        assert!((0..lhs_len).contains(&idx));
+                                        smem_lhs[row * pitch + tx] = Some(idx);
+                                    }
+                                    if rhs_tiled {
+                                        let idx =
+                                            rhs_base + dst_fast * rhs.strides()[0] + load_src_fast;
+                                        assert!((0..rhs_len).contains(&idx));
+                                        smem_rhs[row * pitch + tx] = Some(idx);
+                                    }
+                                }
+                                row += block_rows;
+                            }
+                        }
+                    }
+
+                    // Store phase (after __syncthreads()).
+                    for ty in 0..block_rows {
+                        for tx in 0..tile {
+                            let store_dst_fast = tile_dst_fast + tx as i64;
+                            let mut row = ty;
+                            while row < tile {
+                                let src_fast = tile_src_fast + row as i64;
+                                if store_dst_fast < m && src_fast < n {
+                                    let a = if lhs_tiled {
+                                        smem_lhs[tx * pitch + row]
+                                            .expect("uninitialized smem_lhs read")
+                                    } else {
+                                        let idx = lhs_base
+                                            + store_dst_fast * lhs.strides()[0]
+                                            + src_fast * lhs.strides()[1];
+                                        assert!((0..lhs_len).contains(&idx));
+                                        idx
+                                    };
+                                    let b = if rhs_tiled {
+                                        smem_rhs[tx * pitch + row]
+                                            .expect("uninitialized smem_rhs read")
+                                    } else {
+                                        let idx = rhs_base
+                                            + store_dst_fast * rhs.strides()[0]
+                                            + src_fast * rhs.strides()[1];
+                                        assert!((0..rhs_len).contains(&idx));
+                                        idx
+                                    };
+                                    let o = (out_base
+                                        + store_dst_fast
+                                        + src_fast * out.strides()[1])
+                                        as usize;
+                                    assert!(actual[o].is_none(), "double write at {o}");
+                                    actual[o] = Some((a, b));
+                                }
+                                row += block_rows;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+    }
 }

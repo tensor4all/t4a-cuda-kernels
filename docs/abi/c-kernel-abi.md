@@ -1134,6 +1134,7 @@ identical.
 | gather / scatter add / convert | `(ceil(len/256), 1, 1)` | `(256, 1, 1)` | 0 |
 | unary / binary / compare / select / clamp / combined strided | `(ceil(len/256), 1, 1)` | `(256, 1, 1)` | 0 |
 | revision 15 (`strided_unary`, `strided_binary`, `strided_compare`, `strided_select`) | `(ceil(len/256), 1, 1)`, `len = product(out.extents)` | `(256, 1, 1)` | 0 |
+| revision 17 (`tiled_strided_unary`, `tiled_strided_binary`, `tiled_strided_compare`, `tiled_strided_select`) | `(ceil(M/32), ceil(N/32), batches)`, `M = out.extents[0]`, `N = out.extents[1]`, `batches = product(out.extents[2..])` | `(32, 8, 1)` | `32 * 33 * sum(staged_operand_element_sizes)` |
 | revision 7 linalg auxiliaries | `(ceil(domain/256), 1, 1)` | `(256, 1, 1)` | 0 |
 | revision 8 flat entries (`initialize_permutation`, `extract_r`, `swap_columns`) | `(ceil(domain/256), 1, 1)` | `(256, 1, 1)` | 0 |
 | revision 8 plane entries (`column_norms`, `select_pivot`, `reflector`, `apply_reflector`, `prefix_rank`) | `(tasks, 1, 1)` | `(32, 1, 1)` | 0 |
@@ -1165,7 +1166,7 @@ not reshape the metadata into a device upload to avoid that work.
 The Metal entry set is a second ABI beside the CUDA one, and it is not a
 revision of it: Metal kernels are MSL (`kernel void`, `[[buffer(n)]]`), which is
 not CUDA-source compatible, and `T4A_METAL_ABI_REVISION == 2` is independent of
-`T4A_CUDA_ABI_REVISION == 16`. Header:
+`T4A_CUDA_ABI_REVISION == 17`. Header:
 [`metal/include/t4a/abi.msl`](../../metal/include/t4a/abi.msl). A wrong-vendor
 lookup fails by name, as the vendor-prefix rule requires.
 
@@ -1480,3 +1481,42 @@ The largest by-value kernel parameter block (`t4a_cuda_gather`: three layouts an
 about 2.1 KiB, under the 4 KiB parameter limit. No symbol, signature or kernel body changed; the
 `_any` structs are unchanged. The Metal ABI keeps its own eight-slot structs
 (`T4A_METAL_ABI_REVISION == 2`, `metal::MAX_RANK == 8`).
+
+## Revision 17: tiled shared-memory strided elementwise
+
+Additive revision stacked on revision 16 (`T4A_CUDA_MAX_RANK == 25`): adds four tiled shared-memory
+entries in `cuda/src/elementwise.cu` for non-contiguous strided elementwise reads without changing
+any existing symbol, struct layout or tag.
+
+### Entries
+
+| Symbol | Mirrors | Dtypes | Parameters |
+| --- | --- | --- | --- |
+| `t4a_cuda_tiled_strided_unary` | `t4a_cuda_strided_unary` | as `UnaryOp::accepts` (`F32`, `F64`, `I32`, `I64`, `C32`, `C64`; `C32->F32`, `C64->F64` for `ABS`) | `(void* out, const void* in, t4a_cuda_layout out_layout, t4a_cuda_layout in_layout, int dst_dtype, int src_dtype, int op)` |
+| `t4a_cuda_tiled_strided_binary` | `t4a_cuda_strided_binary` | per `StridedBinaryOp::accepts` (`F32`, `F64`, `I32`, `I64`, `C32`, `C64`) | `(void* out, const void* lhs, const void* rhs, t4a_cuda_layout out_layout, t4a_cuda_layout lhs_layout, t4a_cuda_layout rhs_layout, int dtype, int op, unsigned int* err)` |
+| `t4a_cuda_tiled_strided_compare` | `t4a_cuda_strided_compare` | `F32`, `F64`, `I32`, `I64` -> `Bool` | `(void* out, const void* lhs, const void* rhs, t4a_cuda_layout out_layout, t4a_cuda_layout lhs_layout, t4a_cuda_layout rhs_layout, int dtype, int cmp)` |
+| `t4a_cuda_tiled_strided_select` | `t4a_cuda_strided_select` | `F32`, `F64`, `I32`, `I64` (`Bool` predicate) | `(void* out, const void* pred, const void* on_true, const void* on_false, t4a_cuda_layout out_layout, t4a_cuda_layout pred_layout, t4a_cuda_layout true_layout, t4a_cuda_layout false_layout, int dtype)` |
+
+### Tiling contract and shared memory
+
+- Constants in `abi.cuh` and the Rust facade: `T4A_CUDA_TILED_ELEMENTWISE_TILE = 32`,
+  `T4A_CUDA_TILED_ELEMENTWISE_BLOCK_ROWS = 8`, `T4A_CUDA_TILED_ELEMENTWISE_PADDING = 1`
+  (`pitch = 33`, `32 * 33 = 1056` elements per staged tile).
+- Preconditions enforced by `plan_tiled_strided_{unary,binary,compare,select}`:
+  - `2 <= rank <= T4A_CUDA_MAX_RANK`, matching extents across all operands, and `out` is a
+    destination with `out.strides[0] == 1` (coalesced write along axis 0).
+  - An input operand is staged through dynamic shared memory iff
+    `strides[0] != 1 && strides[1] == 1` (coalesced read along axis 1). At least one input must
+    satisfy this condition (`plan_tiled_strided_unary` requires it of `input`). Any remaining input
+    (e.g. a compact operand with `strides[0] == 1` or a broadcast/scalar operand with
+    `strides[0] == 0`) is read directly during the write phase and consumes no shared memory.
+  - Dynamic shared memory bytes: `1056 * src_dtype.size()` for unary;
+    `1056 * tiles * dtype.size()` for binary/compare (`tiles ∈ {1, 2}`);
+    `1056 * (value_tiles * dtype.size() + pred_tiled)` for select (value tiles placed at byte
+    offset 0 for alignment, predicate tile immediately after). Maximum is `33,792` bytes (`C64`
+    binary with two staged inputs), below `DEFAULT_SHARED_BYTES` (`49,152`).
+- Numerics and overlap: every entry calls the same per-element value helper as its revision-15
+  strided counterpart and flat counterpart, so non-NaN results and checked integer status words are
+  bit-identical. The destination must be disjoint from every input operand.
+- No `_any` general-path twins are exported: ranks above `T4A_CUDA_MAX_RANK` keep the revision-15
+  `_any` entries.

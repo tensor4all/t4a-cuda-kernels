@@ -4297,7 +4297,8 @@ fn revision_17_tiled_strided_elementwise_planners() {
         TILED_ELEMENTWISE_BLOCK_ROWS, TILED_ELEMENTWISE_PADDING, TILED_ELEMENTWISE_TILE,
     };
 
-    let tile_elements = TILED_ELEMENTWISE_TILE * (TILED_ELEMENTWISE_TILE + TILED_ELEMENTWISE_PADDING);
+    let tile_elements =
+        TILED_ELEMENTWISE_TILE * (TILED_ELEMENTWISE_TILE + TILED_ELEMENTWISE_PADDING);
     assert_eq!(tile_elements, 32 * 33);
 
     // 1024 x 1024 transposed f64 (tenferro-rs#2973 benchmark geometry).
@@ -4685,7 +4686,8 @@ fn revision_17_tiled_strided_elementwise_planners() {
         Err(Error::ShapeMismatch)
     );
     // Hardware grid.y and grid.z caps (65535).
-    let too_tall_n = i64::from(t4a_cuda_kernels::MAX_GRID_YZ) * i64::from(TILED_ELEMENTWISE_TILE) + 1;
+    let too_tall_n =
+        i64::from(t4a_cuda_kernels::MAX_GRID_YZ) * i64::from(TILED_ELEMENTWISE_TILE) + 1;
     let wide_out = Layout::compact(&[2, too_tall_n]).unwrap();
     let wide_in = Layout::new(&[2, too_tall_n], &[too_tall_n, 1], 0).unwrap();
     assert_eq!(
@@ -4718,7 +4720,10 @@ fn revision_17_tiled_strided_elementwise_planners() {
 
     // Parameter block budget: select carries four by-value layouts + four pointers + int dtype.
     let select_param_bytes = 4 * std::mem::size_of::<CLayout>() + 4 * 8 + 8;
-    assert!(select_param_bytes < 4096, "select params = {select_param_bytes}");
+    assert!(
+        select_param_bytes < 4096,
+        "select params = {select_param_bytes}"
+    );
 }
 
 #[test]
@@ -4788,7 +4793,12 @@ fn revision_17_tiled_strided_indexing_matches_generic_strided_decoder() {
         (
             Layout::compact(&[19, 33, 2, 3]).unwrap(),
             19 * 33 * 6,
-            Layout::new(&[19, 33, 2, 3], &[-33, 1, 19 * 33, 19 * 33 * 2], 18 * 33 + 5).unwrap(),
+            Layout::new(
+                &[19, 33, 2, 3],
+                &[-33, 1, 19 * 33, 19 * 33 * 2],
+                18 * 33 + 5,
+            )
+            .unwrap(),
             19 * 33 * 6 + 5,
             Layout::new(&[19, 33, 2, 3], &[0, 0, 0, 0], 7).unwrap(),
             8,
@@ -4898,10 +4908,9 @@ fn revision_17_tiled_strided_indexing_matches_generic_strided_decoder() {
                                         assert!((0..rhs_len).contains(&idx));
                                         idx
                                     };
-                                    let o = (out_base
-                                        + store_dst_fast
-                                        + src_fast * out.strides()[1])
-                                        as usize;
+                                    let o =
+                                        (out_base + store_dst_fast + src_fast * out.strides()[1])
+                                            as usize;
                                     assert!(actual[o].is_none(), "double write at {o}");
                                     actual[o] = Some((a, b));
                                 }

@@ -2445,8 +2445,7 @@ pub fn plan_tiled_strided_binary<'a>(
         return Err(Error::UnsupportedOp);
     }
     check_tiled_strided_domain(out, &[lhs, rhs])?;
-    let tiles =
-        u64::from(is_tiled_strided_operand(lhs)) + u64::from(is_tiled_strided_operand(rhs));
+    let tiles = u64::from(is_tiled_strided_operand(lhs)) + u64::from(is_tiled_strided_operand(rhs));
     if tiles == 0 {
         return Err(Error::InvalidTransposeConfig);
     }
@@ -2479,8 +2478,7 @@ pub fn plan_tiled_strided_compare<'a>(
 
     check_dtype(Entry::TiledStridedCompare, dtype)?;
     check_tiled_strided_domain(out, &[lhs, rhs])?;
-    let tiles =
-        u64::from(is_tiled_strided_operand(lhs)) + u64::from(is_tiled_strided_operand(rhs));
+    let tiles = u64::from(is_tiled_strided_operand(lhs)) + u64::from(is_tiled_strided_operand(rhs));
     if tiles == 0 {
         return Err(Error::InvalidTransposeConfig);
     }

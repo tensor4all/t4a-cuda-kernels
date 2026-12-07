@@ -227,16 +227,109 @@ pub fn download<T: Copy>(session: &Session, buf: &Buf, count: usize) -> Vec<T> {
     from_bytes(&read_prefix(session, buf, count * std::mem::size_of::<T>()))
 }
 
-/// A 16-byte-aligned launch-argument slot. The driver copies `size_of::<T>()`
-/// bytes for argument `i` from the pointer handed to `cuLaunchKernel`, so every
-/// by-value argument (including the 144-byte layout) fits here.
+/// Size of a [`Slot`] in bytes: ABI revision 17's largest by-value argument is
+/// `CGatherPlan` at 824 B (`CScatterPlan` is 624 B, `CLayout` is 416 B,
+/// `CAxisValues` is 208 B), which outgrew the old 384 B slot on A100 run 10274
+/// (`gpu_gather_scatter` panicked before launch); 1024 leaves headroom over
+/// `CGatherPlan` for future ABI revisions.
+const SLOT_BYTES: usize = 1024;
+
+/// A 16-byte-aligned, 1024-byte launch-argument slot. The driver copies
+/// `size_of::<T>()` bytes for argument `i` from the pointer handed to
+/// `cuLaunchKernel`, so every ABI-17 by-value argument (driven by the 824-byte
+/// `CGatherPlan`, plus 624-byte `CScatterPlan`, 416-byte `CLayout`, and
+/// 208-byte `CAxisValues`) fits here with headroom for future revisions.
 #[repr(C, align(16))]
-pub struct Slot([u8; 384]);
+pub struct Slot([u8; SLOT_BYTES]);
+
+const _: () = {
+    assert!(
+        std::mem::size_of::<Slot>() == SLOT_BYTES,
+        "Slot size must equal SLOT_BYTES (1024 B)"
+    );
+    assert!(
+        std::mem::align_of::<Slot>() == 16,
+        "Slot alignment must remain 16 B"
+    );
+    assert!(
+        std::mem::size_of::<CGatherPlan>() <= SLOT_BYTES,
+        "CGatherPlan (824 B in ABI 17) exceeds SLOT_BYTES"
+    );
+    assert!(
+        std::mem::align_of::<CGatherPlan>() <= 16,
+        "CGatherPlan alignment exceeds Slot alignment (16 B)"
+    );
+    assert!(
+        std::mem::size_of::<CScatterPlan>() <= SLOT_BYTES,
+        "CScatterPlan (624 B in ABI 17) exceeds SLOT_BYTES"
+    );
+    assert!(
+        std::mem::align_of::<CScatterPlan>() <= 16,
+        "CScatterPlan alignment exceeds Slot alignment (16 B)"
+    );
+    assert!(
+        std::mem::size_of::<CLayout>() <= SLOT_BYTES,
+        "CLayout (416 B in ABI 17) exceeds SLOT_BYTES"
+    );
+    assert!(
+        std::mem::align_of::<CLayout>() <= 16,
+        "CLayout alignment exceeds Slot alignment (16 B)"
+    );
+    assert!(
+        std::mem::size_of::<CAxisValues>() <= SLOT_BYTES,
+        "CAxisValues (208 B in ABI 17) exceeds SLOT_BYTES"
+    );
+    assert!(
+        std::mem::align_of::<CAxisValues>() <= 16,
+        "CAxisValues alignment exceeds Slot alignment (16 B)"
+    );
+    assert!(
+        std::mem::size_of::<CTransposeConfig>() <= SLOT_BYTES,
+        "CTransposeConfig (16 B in ABI 17) exceeds SLOT_BYTES"
+    );
+    assert!(
+        std::mem::align_of::<CTransposeConfig>() <= 16,
+        "CTransposeConfig alignment exceeds Slot alignment (16 B)"
+    );
+    assert!(
+        std::mem::size_of::<CLayoutAny>() <= SLOT_BYTES,
+        "CLayoutAny (32 B in ABI 17) exceeds SLOT_BYTES"
+    );
+    assert!(
+        std::mem::align_of::<CLayoutAny>() <= 16,
+        "CLayoutAny alignment exceeds Slot alignment (16 B)"
+    );
+    assert!(
+        std::mem::size_of::<CAxisValuesAny>() <= SLOT_BYTES,
+        "CAxisValuesAny (16 B in ABI 17) exceeds SLOT_BYTES"
+    );
+    assert!(
+        std::mem::align_of::<CAxisValuesAny>() <= 16,
+        "CAxisValuesAny alignment exceeds Slot alignment (16 B)"
+    );
+    assert!(
+        std::mem::size_of::<CGatherPlanAny>() <= SLOT_BYTES,
+        "CGatherPlanAny (56 B in ABI 17) exceeds SLOT_BYTES"
+    );
+    assert!(
+        std::mem::align_of::<CGatherPlanAny>() <= 16,
+        "CGatherPlanAny alignment exceeds Slot alignment (16 B)"
+    );
+    assert!(
+        std::mem::size_of::<CScatterPlanAny>() <= SLOT_BYTES,
+        "CScatterPlanAny (48 B in ABI 17) exceeds SLOT_BYTES"
+    );
+    assert!(
+        std::mem::align_of::<CScatterPlanAny>() <= 16,
+        "CScatterPlanAny alignment exceeds Slot alignment (16 B)"
+    );
+};
 
 impl Slot {
     fn store<T: Copy>(value: &T) -> Slot {
-        assert!(std::mem::size_of::<T>() <= 384);
-        let mut slot = Slot([0u8; 384]);
+        assert!(std::mem::size_of::<T>() <= SLOT_BYTES);
+        assert!(std::mem::align_of::<T>() <= 16);
+        let mut slot = Slot([0u8; SLOT_BYTES]);
         slot.0[..std::mem::size_of::<T>()].copy_from_slice(as_bytes(std::slice::from_ref(value)));
         slot
     }

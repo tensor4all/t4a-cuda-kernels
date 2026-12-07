@@ -88,3 +88,8 @@ jobs:
               -o "/tmp/cubins/$name.cubin" "$src"
             echo "compiled $src"
           done
+          # The cbrng test instantiations: hosted CI then at least compiles the
+          # templates in cuda/include/t4a/cbrng.cuh (--fmad=false, as the design requires).
+          nvcc -std=c++17 -cubin -arch=sm_80 --fmad=false -I cuda/include \
+            -o /tmp/cubins/cbrng_kernels.cubin tests/cuda/cbrng_kernels.cu
+          echo "compiled tests/cuda/cbrng_kernels.cu"

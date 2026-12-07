@@ -37,6 +37,11 @@ grid and block). No block size, grid shape or thread count appears in what is wr
 | `rng_split<R>` | key `j` of the split | `key_stride`/`word_stride` give interleaved `(2, 1)` or column-major `[n, 2]` `(1, n)` |
 | `rng_fold_in<R>` | one derived key | scalar op, one thread does it |
 
+* One key per launch, at any word stride: every template takes `key` and
+  `key_word_stride` (right after `key`) and reads `key[0]` and
+  `key[key_word_stride]`. Stride 1 is an `I32[2]` tensor; key `j` of the
+  column-major `I32[n, 2]` that `RngSplit` returns is `base + j` with stride `n`.
+  Batched keys (several keys per launch) are out of scope. `T4A_CBRNG_REVISION` is 2.
 * `first` is the logical column-major index of `out[0]`; a range cut into launches
   concatenates to one launch. Output is contiguous in logical order; strided output
   is a step-4 layout concern.
@@ -53,7 +58,11 @@ grid and block). No block size, grid shape or thread count appears in what is wr
 and one subtraction of 1.0, a multiply-high, integer arithmetic), so they do not
 depend on it, but the step-4 transforms plugged into `pair_draws` must not be
 contracted and share the module's options, as the design requires. No
-`--use_fast_math`. Nothing needs a capability above the oldest the toolkit targets:
+`--use_fast_math`: the header has `#if defined(__USE_FAST_MATH__)` → `#error`, which
+nvcc honours. **Gap:** whether NVRTC defines `__USE_FAST_MATH__` under
+`-use_fast_math` has not been checked (no CUDA toolchain on the authoring host), so
+the guard is only known to work for nvcc and there is no NVRTC test of it; to be
+checked on a GPU host. Nothing needs a capability above the oldest the toolkit targets:
 the header uses `__umulhi`, `__umul64hi` and 32/64-bit integer arithmetic; it is
 compiled in the tests for `sm_70`, `sm_80`, `sm_90` (cubin, nvcc 12.0) and
 `compute_70/80/90` (NVRTC); runs are on `sm_80`.

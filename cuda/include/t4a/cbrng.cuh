@@ -32,7 +32,13 @@
 #error "t4a/cbrng.cuh requires C++"
 #endif
 
-#define T4A_CBRNG_REVISION 1
+// Bit-identical random numbers need IEEE arithmetic (the step-4 transforms
+// in particular). Fast math would change them.
+#if defined(__USE_FAST_MATH__)
+#error "t4a/cbrng.cuh: bit-identical random numbers need IEEE arithmetic; do not compile with fast math"
+#endif
+
+#define T4A_CBRNG_REVISION 2
 
 namespace t4a_cbrng {
 
@@ -50,10 +56,13 @@ struct Key {
   u32 w1;
 };
 
-__device__ __forceinline__ Key load_key(const u32* key) {
+// The two words of one key are `word_stride` elements apart: 1 for an I32[2]
+// tensor, n for key j of a column-major I32[n, 2] tensor (pass `out + j`).
+__device__ __forceinline__ Key load_key(const u32* key,
+                                        long long word_stride) {
   Key k;
   k.w0 = key[0];
-  k.w1 = key[1];
+  k.w1 = key[word_stride];
   return k;
 }
 
@@ -309,8 +318,10 @@ struct Integer<long long> {
 // `bits` (the raw word every transform is built from).
 //
 // Conventions shared by all of them:
-//   * `key` is a device pointer to two u32 words (an I32[2] tensor). It is
-//     read, never written.
+//   * `key` is a device pointer to the first word of one key, whose second
+//     word is at `key[key_word_stride]` (an I32[2] tensor has stride 1; key j
+//     of a column-major I32[n, 2] tensor is `base + j` with stride n). It is
+//     read, never written. One key per launch; batched keys are out of scope.
 //   * `first` is the logical (column-major) index of `out[0]`, and `n` the
 //     number of scalar elements to write. A tensor larger than one launch is
 //     filled in several launches with consecutive `first`; the concatenation
@@ -326,9 +337,10 @@ struct Integer<long long> {
 
 // Raw bits: element i is word i of the stream.
 template <class R>
-__device__ __forceinline__ void rng_bits(const u32* key, u64 first, u64 n,
-                                         u32* out) {
-  const Key k = load_key(key);
+__device__ __forceinline__ void rng_bits(const u32* key,
+                                         long long key_word_stride, u64 first,
+                                         u64 n, u32* out) {
+  const Key k = load_key(key, key_word_stride);
   for (u64 i = thread_rank(); i < n; i += thread_count()) {
     u32 w[1];
     load_words<R, 1>(k, (first + i), w);
@@ -338,10 +350,11 @@ __device__ __forceinline__ void rng_bits(const u32* key, u64 first, u64 n,
 
 // Uniform on [0, 1): scalar element e uses words W*e .. W*e + W - 1.
 template <class R, class T>
-__device__ __forceinline__ void rng_uniform(const u32* key, u64 first, u64 n,
-                                            T* out) {
+__device__ __forceinline__ void rng_uniform(const u32* key,
+                                            long long key_word_stride,
+                                            u64 first, u64 n, T* out) {
   constexpr int W = Real<T>::WORDS;
-  const Key k = load_key(key);
+  const Key k = load_key(key, key_word_stride);
   for (u64 i = thread_rank(); i < n; i += thread_count()) {
     u32 w[W];
     load_words<R, W>(k, (first + i) * (u64)W, w);
@@ -352,10 +365,11 @@ __device__ __forceinline__ void rng_uniform(const u32* key, u64 first, u64 n,
 // Integers: element e uses words 2e and 2e + 1 (high word first), then the
 // range map. `lo` and `hi` are device scalars (the primitive's inputs).
 template <class R, class T>
-__device__ __forceinline__ void rng_integer(const u32* key, const T* lo,
-                                            const T* hi, u64 first, u64 n,
-                                            T* out) {
-  const Key k = load_key(key);
+__device__ __forceinline__ void rng_integer(const u32* key,
+                                            long long key_word_stride,
+                                            const T* lo, const T* hi,
+                                            u64 first, u64 n, T* out) {
+  const Key k = load_key(key, key_word_stride);
   const T lo_v = *lo, hi_v = *hi;
   for (u64 i = thread_rank(); i < n; i += thread_count()) {
     u32 w[2];
@@ -374,10 +388,11 @@ __device__ __forceinline__ void rng_integer(const u32* key, const T* lo,
 // i is scalars 2i and 2i + 1, i.e. draw i, so the same template serves it
 // with `n = 2 * elements`.
 template <class R, class T, class F>
-__device__ __forceinline__ void pair_draws(const u32* key, u64 first, u64 n,
-                                           T* out) {
+__device__ __forceinline__ void pair_draws(const u32* key,
+                                           long long key_word_stride,
+                                           u64 first, u64 n, T* out) {
   constexpr int W = Real<T>::WORDS;
-  const Key k = load_key(key);
+  const Key k = load_key(key, key_word_stride);
   for (u64 i = thread_rank(); i < n; i += thread_count()) {
     const u64 e = first + i;
     u32 w[2 * W];
@@ -392,10 +407,11 @@ __device__ __forceinline__ void pair_draws(const u32* key, u64 first, u64 n,
 // for words c = 0, 1: (2, 1) gives n consecutive pairs, (1, n) gives the
 // column-major I32[n, 2] tensor.
 template <class R>
-__device__ __forceinline__ void rng_split(const u32* key, u64 n, u32* out,
-                                          long long key_stride,
+__device__ __forceinline__ void rng_split(const u32* key,
+                                          long long key_word_stride, u64 n,
+                                          u32* out, long long key_stride,
                                           long long word_stride) {
-  const Key k = load_key(key);
+  const Key k = load_key(key, key_word_stride);
   for (u64 j = thread_rank(); j < n; j += thread_count()) {
     const Key d = R::split_key(k, j);
     out[(long long)j * key_stride] = d.w0;
@@ -407,10 +423,11 @@ __device__ __forceinline__ void rng_split(const u32* key, u64 n, u32* out,
 // operation: the work is one block function, so one thread does it (any
 // launch shape gives the same result; extra threads do nothing).
 template <class R>
-__device__ __forceinline__ void rng_fold_in(const u32* key, const u32* data,
-                                            u32* out) {
+__device__ __forceinline__ void rng_fold_in(const u32* key,
+                                            long long key_word_stride,
+                                            const u32* data, u32* out) {
   if (thread_rank() == 0) {
-    const Key d = R::fold_in_key(load_key(key), *data);
+    const Key d = R::fold_in_key(load_key(key, key_word_stride), *data);
     out[0] = d.w0;
     out[1] = d.w1;
   }

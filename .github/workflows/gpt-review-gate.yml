@@ -9,14 +9,24 @@ name: gpt review gate
 # `_Reviewed head: `<sha>`` line that pins the review to a commit. A review of an older head does not count — that is
 # the whole point, since a head that moved is a different tree.
 #
-# Why `pull_request_target` plus `issue_comment`: the gate has to re-evaluate when a review is posted, and a comment
+# Why `workflow_run` plus `issue_comment`: the gate has to re-evaluate when a review is posted, and a comment
 # does not trigger `pull_request`. Writing a commit status from the comment path is what turns a comment into a
-# branch-protection signal. Nothing here checks out or runs PR code, so the `pull_request_target` caveat (secrets and
-# a writable token on untrusted code) does not apply: no code is executed.
+# branch-protection signal. Nothing here checks out or runs PR code: no code from a PR is executed.
+#
+# Why `workflow_run` and not `pull_request_target` for the PR events: every `pull_request_target` start of this
+# workflow ended in `startup_failure` with the annotation "GitHub restricts `pull_request_target` on public
+# repositories by default. To allow the event trigger, configure an Actions policy." (run 47915957550 on #48's head
+# 0dcfce40; no job was created, so the required context never appeared on a pushed head). The PR events now arrive
+# through `gpt-review-gate-trigger.yml` (plain `pull_request`, no permissions, does nothing), and this workflow
+# runs when that one completes. `workflow_run` always runs this file as it is on `main`, with this file's
+# permissions, so a PR cannot change what the gate reads or how it decides — the same property `pull_request_target`
+# gave. Nothing from the trigger run is trusted: not its artifacts (there are none), not its conclusion; only the PR
+# number GitHub attaches to the event, and the head and comments read back from the API.
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
+  workflow_run:
+    workflows: [gpt review gate trigger]
+    types: [completed]
   issue_comment:
     types: [created, edited, deleted]
 
@@ -26,32 +36,73 @@ permissions:
   issues: read
   statuses: write
 
-concurrency:
-  group: gpt-review-gate-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: true
-
 jobs:
+  # Which pull requests this event is about. A `workflow_run` payload carries `pull_requests` for a same-repository
+  # branch and an empty list for a fork's branch, so the fork case is looked up by the head commit (open PRs into
+  # this repository associated with that commit). Evaluating a PR whose head has since moved is harmless: the gate
+  # reads the PR's *current* head from the API and posts on that. A comment on a plain issue gives an empty list:
+  # nothing to gate.
+  resolve:
+    name: resolve pull request
+    runs-on: ubuntu-24.04
+    outputs:
+      numbers: ${{ steps.find.outputs.numbers }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          # `issue_comment` fires for issues and pull requests alike; only the latter are gated. (The first draft
+          # tested `issue.pull_request != null` on every event, which was false on every PR event, so the gate
+          # exited success without reading the head. Key the skip on the one event where a comment may really be
+          # about a plain issue.)
+          IS_COMMENT_ON_ISSUE: ${{ github.event_name == 'issue_comment' && github.event.issue.pull_request == null }}
+          RUN_PRS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = issue_comment ]; then
+            if [ "$IS_COMMENT_ON_ISSUE" = "true" ]; then
+              echo "comment on an issue, not a pull request; nothing to gate"; numbers='[]'
+            else
+              numbers=$(jq -cn --argjson n "$ISSUE_NUMBER" '[$n]')
+            fi
+          else
+            numbers=$(printf '%s' "$RUN_PRS" | jq -c '[.[]? | .number] | unique')
+            if [ "$numbers" = '[]' ]; then
+              numbers=$(gh api "repos/$REPO/commits/$RUN_HEAD_SHA/pulls" \
+                | jq -c --arg repo "$REPO" '[.[] | select(.state == "open" and .base.repo.full_name == $repo) | .number] | unique')
+            fi
+          fi
+          echo "pull requests to gate: $numbers"
+          echo "numbers=$numbers" >> "$GITHUB_OUTPUT"
+
   gate:
     name: gpt review gate
+    needs: resolve
+    if: needs.resolve.outputs.numbers != '[]'
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        number: ${{ fromJSON(needs.resolve.outputs.numbers) }}
+    # One evaluation per PR at a time, whichever event started it; a newer one cancels an older one, so a stale
+    # read of the comments cannot post after a fresh one.
+    concurrency:
+      group: gpt-review-gate-${{ matrix.number }}
+      cancel-in-progress: true
     steps:
       - name: Require a review of the current head
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
-          # `pull_request_target` carries `github.event.pull_request` and no `github.event.issue`, so the
-          # first draft's `issue.pull_request != null` test was false on every PR event and the gate exited
-          # success without reading the head. Key the skip on the one event where a comment may really be
-          # about a plain issue.
-          IS_COMMENT_ON_ISSUE: ${{ github.event_name == 'issue_comment' && github.event.issue.pull_request == null }}
+          NUMBER: ${{ matrix.number }}
           # Only these accounts can satisfy the gate (see the comment on the comments query below).
           TRUSTED_REVIEWERS: shinaoka,MartinMikkelsen
         run: |
           set -euo pipefail
-          if [ "$IS_COMMENT_ON_ISSUE" = "true" ]; then
-            echo "comment on an issue, not a pull request; nothing to gate"; exit 0
-          fi
 
           head=$(gh api "repos/$REPO/pulls/$NUMBER" --jq .head.sha)
           draft=$(gh api "repos/$REPO/pulls/$NUMBER" --jq .draft)

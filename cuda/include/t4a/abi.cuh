@@ -15,8 +15,8 @@
 #error "t4a/abi.cuh requires C++"
 #endif
 
-#define T4A_CUDA_MAX_RANK 8
-#define T4A_CUDA_ABI_REVISION 16
+#define T4A_CUDA_MAX_RANK 25
+#define T4A_CUDA_ABI_REVISION 17
 
 static_assert(sizeof(int) == 4, "the C ABI requires 32-bit int");
 static_assert(sizeof(long long) == 8, "the C ABI requires 64-bit long long");
@@ -267,7 +267,7 @@ typedef struct {
   int vector_width;
 } t4a_cuda_transpose_config;
 
-static_assert(sizeof(t4a_cuda_layout) == 144, "t4a_cuda_layout ABI size");
+static_assert(sizeof(t4a_cuda_layout) == 416, "t4a_cuda_layout ABI size");
 static_assert(alignof(t4a_cuda_layout) == 8, "t4a_cuda_layout ABI alignment");
 #if !defined(__CUDACC_RTC__)
 static_assert(__builtin_offsetof(t4a_cuda_layout, offset) == 8, "t4a_cuda_layout.offset offset");
@@ -276,18 +276,18 @@ static_assert(__builtin_offsetof(t4a_cuda_layout, offset) == 8, "t4a_cuda_layout
 static_assert(__builtin_offsetof(t4a_cuda_layout, extents) == 16, "t4a_cuda_layout.extents offset");
 #endif
 #if !defined(__CUDACC_RTC__)
-static_assert(__builtin_offsetof(t4a_cuda_layout, strides) == 80, "t4a_cuda_layout.strides offset");
+static_assert(__builtin_offsetof(t4a_cuda_layout, strides) == 216, "t4a_cuda_layout.strides offset");
 #endif
 static_assert(alignof(t4a_cuda_transpose_config) == 4, "t4a_cuda_transpose_config ABI alignment");
 static_assert(sizeof(t4a_cuda_transpose_config) == 16, "t4a_cuda_transpose_config ABI size");
-static_assert(sizeof(t4a_cuda_axis_values) == 72, "t4a_cuda_axis_values ABI size");
-static_assert(sizeof(t4a_cuda_gather_plan) == 280, "t4a_cuda_gather_plan ABI size");
+static_assert(sizeof(t4a_cuda_axis_values) == 208, "t4a_cuda_axis_values ABI size");
+static_assert(sizeof(t4a_cuda_gather_plan) == 824, "t4a_cuda_gather_plan ABI size");
 static_assert(alignof(t4a_cuda_gather_plan) == 8, "t4a_cuda_gather_plan ABI alignment");
 #if !defined(__CUDACC_RTC__)
 static_assert(__builtin_offsetof(t4a_cuda_gather_plan, window_dims) == 24,
               "t4a_cuda_gather_plan.window_dims offset");
 #endif
-static_assert(sizeof(t4a_cuda_scatter_plan) == 216, "t4a_cuda_scatter_plan ABI size");
+static_assert(sizeof(t4a_cuda_scatter_plan) == 624, "t4a_cuda_scatter_plan ABI size");
 static_assert(alignof(t4a_cuda_scatter_plan) == 8, "t4a_cuda_scatter_plan ABI alignment");
 #if !defined(__CUDACC_RTC__)
 static_assert(__builtin_offsetof(t4a_cuda_scatter_plan, window_dims) == 24,

@@ -27,6 +27,19 @@ fn abi_revision_matches_the_c_header() {
 }
 
 #[test]
+fn max_rank_matches_the_c_header() {
+    let header = include_str!("../cuda/include/t4a/abi.cuh");
+    let declared = header
+        .lines()
+        .find(|line| line.starts_with("#define T4A_CUDA_MAX_RANK "))
+        .expect("the header declares the rank cap")
+        .rsplit(' ')
+        .next()
+        .expect("a numeric cap");
+    assert_eq!(declared.trim().parse::<usize>().unwrap(), MAX_RANK);
+}
+
+#[test]
 fn abi_revision_is_documented() {
     let abi = include_str!("../docs/abi/c-kernel-abi.md");
     assert!(abi.contains(&format!("revision {ABI_REVISION}")) || abi.contains("Revision"));
@@ -35,7 +48,10 @@ fn abi_revision_is_documented() {
 
 #[test]
 fn layout_rejects_bad_inputs() {
-    assert_eq!(Layout::new(&[1; 9], &[1; 9], 0), Err(Error::RankOutOfRange));
+    assert_eq!(
+        Layout::new(&[1; 26], &[1; 26], 0),
+        Err(Error::RankOutOfRange)
+    );
     assert_eq!(Layout::new(&[1, 2], &[1], 0), Err(Error::RankLength));
     assert_eq!(Layout::new(&[-1], &[1], 0), Err(Error::NegativeExtent));
 }
@@ -296,7 +312,7 @@ fn c_layout_mirror_round_trips() {
     assert_eq!(mirror.offset, 4);
     assert_eq!(&mirror.extents[..3], &[2, 3, 0]);
     assert_eq!(&mirror.strides[..3], &[1, 2, 0]);
-    assert_eq!(std::mem::size_of::<CLayout>(), 144);
+    assert_eq!(std::mem::size_of::<CLayout>(), 416);
     assert_eq!(std::mem::size_of::<CTransposeConfig>(), 16);
     let config = TransposeConfig::DEFAULT;
     let c_config: CTransposeConfig = config.into();
@@ -401,7 +417,7 @@ fn entry_dtype_matrix_matches_the_abi_document() {
     assert_eq!(Entry::Pad.supported_dtypes(), &DType::ALL);
     assert_eq!(Entry::Add.supported_dtypes().len(), 6);
     assert_eq!(Entry::FillZero.supported_dtypes(), &DType::ALL);
-    assert_eq!(MAX_RANK, 8);
+    assert_eq!(MAX_RANK, 25);
     assert!((0..7).all(|tag| DType::from_tag(tag).map(DType::tag) == Some(tag)));
     assert_eq!(DType::from_tag(7), None);
 }
@@ -676,8 +692,8 @@ fn c_axis_values_mirror_layout() {
     let mirror = CAxisValues::new(&[1, -2, 3]).unwrap();
     assert_eq!(mirror.rank, 3);
     assert_eq!(&mirror.values[..4], &[1, -2, 3, 0]);
-    assert_eq!(std::mem::size_of::<CAxisValues>(), 72);
-    assert_eq!(CAxisValues::new(&[0; 9]), Err(Error::RankOutOfRange));
+    assert_eq!(std::mem::size_of::<CAxisValues>(), 208);
+    assert_eq!(CAxisValues::new(&[0; 26]), Err(Error::RankOutOfRange));
 }
 
 // --- revision 3: reductions -------------------------------------------------
@@ -1414,7 +1430,7 @@ fn gather_and_scatter_mirrors_have_the_documented_layout() {
     assert_eq!(&mirror.window_dims[..2], &[1, 0]);
     assert_eq!(&mirror.offset_dims[..2], &[1, 0]);
     assert_eq!(&mirror.slice_sizes[..3], &[1, 3, 0]);
-    assert_eq!(std::mem::size_of::<CGatherPlan>(), 280);
+    assert_eq!(std::mem::size_of::<CGatherPlan>(), 824);
 
     let scatter = ScatterPlan {
         window_dims: vec![0],
@@ -1425,7 +1441,7 @@ fn gather_and_scatter_mirrors_have_the_documented_layout() {
     let mirror = CScatterPlan::new(1, 2, &scatter).unwrap();
     assert_eq!(mirror.window_rank, 1);
     assert_eq!(mirror.scatter_map_len, 1);
-    assert_eq!(std::mem::size_of::<CScatterPlan>(), 216);
+    assert_eq!(std::mem::size_of::<CScatterPlan>(), 624);
 }
 
 #[test]
@@ -2759,9 +2775,13 @@ fn compact_wide(extents: &[i64]) -> WideLayout {
 }
 
 #[test]
-fn general_path_accepts_rank_nine_and_sixteen() {
-    for rank in [9usize, 16] {
-        let extents: Vec<i64> = (0..rank).map(|axis| 2 + axis as i64 % 3).collect();
+fn general_path_accepts_ranks_above_the_cap() {
+    // 26 is the first rank above `MAX_RANK`; only the first axes are non-unit so the
+    // element counts stay small.
+    for rank in [MAX_RANK + 1, 32] {
+        let extents: Vec<i64> = (0..rank)
+            .map(|axis| if axis < 4 { 2 + axis as i64 % 3 } else { 1 })
+            .collect();
         let layout = compact_wide(&extents);
         let len = layout.element_count().unwrap();
 
@@ -2775,7 +2795,7 @@ fn general_path_accepts_rank_nine_and_sixteen() {
         assert_eq!(launch.variant, RankVariant::General);
 
         // Windowing: the output is the first half of every axis.
-        let out: Vec<i64> = extents.iter().map(|extent| extent / 2).collect();
+        let out: Vec<i64> = extents.iter().map(|extent| (extent / 2).max(1)).collect();
         let out_layout = compact_wide(&out);
         let out_len = out_layout.element_count().unwrap();
         let starts = vec![0i64; rank];
@@ -2862,7 +2882,7 @@ fn fast_variants_still_report_the_fast_policy() {
 #[test]
 fn the_variant_is_general_when_any_participating_rank_is() {
     let out = Layout::compact(&[2, 2]).unwrap();
-    let operand = compact_wide(&[2, 2, 1, 1, 1, 1, 1, 1, 3]);
+    let operand = compact_wide(&[vec![2, 2], vec![1; 23], vec![3]].concat());
     let out_len = out.element_count().unwrap();
     let operand_len = operand.element_count().unwrap();
     let launch = plan_materialize_strided(DType::F32, &operand, operand_len).unwrap();
@@ -2872,7 +2892,7 @@ fn the_variant_is_general_when_any_participating_rank_is() {
         RankVariant::General
     );
     assert_eq!(RankVariant::select(&[out.as_ref()], &[]), RankVariant::Fast);
-    assert_eq!(RankVariant::select(&[], &[9]), RankVariant::General);
+    assert_eq!(RankVariant::select(&[], &[26]), RankVariant::General);
     // A strided-to-strided plan whose two layouts share extents still takes the
     // general symbol when the shared rank is above the fast bound.
     let launch =
@@ -3143,10 +3163,10 @@ fn broadcast_in_dim_plans_the_rank_map() {
     // A scalar input (rank 0) broadcasts to every destination element.
     let scalar = Layout::compact(&[]).unwrap();
     assert!(plan_broadcast_in_dim(DType::F64, &out, 6, &scalar, 1, &[]).is_ok());
-    // Rank 9 in the general path, with and without a by-value mirror.
-    let wide_out = WideLayout::compact(vec![2; 9]).unwrap();
-    let wide_in = WideLayout::compact(vec![2; 9]).unwrap();
-    let dims: Vec<i64> = (0..9).collect();
+    // Rank 26 (one above the cap) takes the general path.
+    let wide_out = WideLayout::compact([vec![2; 8], vec![1; 18]].concat()).unwrap();
+    let wide_in = WideLayout::compact([vec![2; 8], vec![1; 18]].concat()).unwrap();
+    let dims: Vec<i64> = (0..26).collect();
     let len = wide_out.element_count().unwrap();
     let launch = plan_broadcast_in_dim(DType::F64, &wide_out, len, &wide_in, len, &dims).unwrap();
     assert_eq!(launch.variant, RankVariant::General);
@@ -3185,9 +3205,9 @@ fn concatenate_copy_plans_the_axis_offset() {
         plan_concatenate_copy(DType::F64, &out, 10, &other, 9, 1, 0),
         Err(Error::ShapeMismatch)
     ));
-    // Rank 16 is general and fits when the shifted axis has room.
-    let wide_out = WideLayout::compact(vec![2; 16]).unwrap();
-    let wide_in = WideLayout::compact(vec![2; 16]).unwrap();
+    // Rank 26 is general and fits when the shifted axis has room.
+    let wide_out = WideLayout::compact([vec![2; 4], vec![1; 22]].concat()).unwrap();
+    let wide_in = WideLayout::compact([vec![2; 4], vec![1; 22]].concat()).unwrap();
     let len = wide_in.element_count().unwrap();
     let out_len = wide_out.element_count().unwrap();
     let launch =
@@ -3450,12 +3470,12 @@ fn triangular_views_read_through_the_input_layout() {
             .grid,
         [3907, 1, 1]
     );
-    // Rank 9 selects the general symbol; rank 8 still selects the fast one.
-    let nine = wide_compact(&[2, 2, 2, 2, 2, 2, 2, 2, 3]);
+    // Rank 26 selects the general symbol; rank 25 still selects the fast one.
+    let nine = wide_compact(&[vec![2; 8], vec![3], vec![1; 17]].concat());
     assert_eq!(nine.element_count().unwrap(), 768);
     let launch = plan_triu_view(DType::F32, 768, &nine, 768).unwrap();
     assert_eq!(launch.variant, RankVariant::General);
-    let eight = wide_compact(&[2, 2, 2, 2, 2, 2, 2, 3]);
+    let eight = wide_compact(&[vec![2; 7], vec![3], vec![1; 17]].concat());
     assert_eq!(
         plan_triu_view(DType::F32, 384, &eight, 384)
             .unwrap()
@@ -3545,21 +3565,24 @@ fn dynamic_update_slice_plans_the_update_domain() {
         [1, 1, 1]
     );
 
-    // Rank 9 selects the general symbol and its geometry is carried in device
+    // Rank 26 selects the general symbol and its geometry is carried in device
     // memory; the update extent is checked on the non-unit high axis.
-    let nine = wide_compact(&[2, 2, 2, 2, 2, 2, 2, 2, 3]);
-    let mut update_extents = vec![1i64; 9];
-    update_extents[8] = 2;
+    let mut nine_extents = vec![2i64; 8];
+    nine_extents[7] = 3;
+    nine_extents.extend(vec![1i64; 18]);
+    let nine = wide_compact(&nine_extents);
+    let mut update_extents = vec![1i64; 26];
+    update_extents[7] = 2;
     let update_nine = wide_compact(&update_extents);
     let launch =
-        plan_dynamic_update_slice(DType::F32, DType::I32, &nine, 768, &update_nine, 2, 9).unwrap();
+        plan_dynamic_update_slice(DType::F32, DType::I32, &nine, 384, &update_nine, 2, 26).unwrap();
     assert_eq!(launch.variant, RankVariant::General);
     assert_eq!(launch.grid, [1, 1, 1]);
-    let mut too_wide_extents = vec![1i64; 9];
-    too_wide_extents[8] = 4;
+    let mut too_wide_extents = vec![1i64; 26];
+    too_wide_extents[7] = 4;
     let too_wide_nine = wide_compact(&too_wide_extents);
     assert_eq!(
-        plan_dynamic_update_slice(DType::F32, DType::I32, &nine, 768, &too_wide_nine, 4, 9),
+        plan_dynamic_update_slice(DType::F32, DType::I32, &nine, 384, &too_wide_nine, 4, 26),
         Err(Error::ShapeMismatch)
     );
 
@@ -4127,8 +4150,8 @@ fn revision_15_layout_taking_elementwise_planners() {
     )
     .is_err());
 
-    // Rank 9 selects the general symbol.
-    let extents = vec![2i64; 9];
+    // Rank 26 selects the general symbol.
+    let extents = [vec![2i64; 9], vec![1i64; 17]].concat();
     let mut stride = 1;
     let strides: Vec<i64> = extents
         .iter()
@@ -4349,7 +4372,7 @@ fn revision_16_tiled_elementwise_planners() {
         ),
         Err(Error::UnsupportedOp)
     );
-    let wide = WideLayout::compact(vec![2; MAX_RANK + 1]).unwrap();
+    let wide = WideLayout::compact([vec![2; 9], vec![1; MAX_RANK + 1 - 9]].concat()).unwrap();
     assert_eq!(
         plan_tiled_unary(
             UnaryOp::Neg,
@@ -4420,4 +4443,62 @@ fn revision_16_tiled_elementwise_planners() {
             "elementwise"
         );
     }
+}
+
+// --- ABI revision 17: MAX_RANK = 25 -----------------------------------------------
+
+#[test]
+fn the_rank_cap_is_25_and_the_mirror_is_416_bytes() {
+    assert_eq!(MAX_RANK, 25);
+    assert_eq!(ABI_REVISION, 17);
+    assert_eq!(std::mem::size_of::<CLayout>(), 16 + 2 * 8 * 25);
+    // Largest by-value kernel parameter block across all `__global__` entries is
+    // `t4a_cuda_gather` (cuda/src/gather_scatter.cu:454): three 64-bit pointers,
+    // two 32-bit tags, three `t4a_cuda_layout`s, one `t4a_cuda_gather_plan` and
+    // one 64-bit length. Must stay well below the 4 KiB CUDA parameter limit.
+    let gather_param_bytes =
+        3 * 8 + 2 * 4 + 3 * std::mem::size_of::<CLayout>() + std::mem::size_of::<CGatherPlan>() + 8;
+    assert_eq!(gather_param_bytes, 2112);
+    assert!(gather_param_bytes < 4096);
+}
+
+#[test]
+fn rank_25_is_accepted_on_the_by_value_path() {
+    let extents = [1i64; 25];
+    let strides: Vec<i64> = (0..25).collect();
+    let layout = Layout::new(&extents, &strides, 3).unwrap();
+    let mirror = CLayout::new(&layout);
+    assert_eq!(mirror.rank, 25);
+    assert_eq!(&mirror.strides[..], &strides[..]);
+    let wide = WideLayout::new(extents.to_vec(), strides.clone(), 3).unwrap();
+    assert_eq!(CLayout::from_wide(&wide).unwrap(), mirror);
+    assert_eq!(CAxisValues::new(&[7; 25]).unwrap().rank, 25);
+}
+
+#[test]
+fn rank_26_is_refused_and_the_message_names_the_cap() {
+    let extents = [1i64; 26];
+    let strides = [1i64; 26];
+    assert_eq!(
+        Layout::new(&extents, &strides, 0),
+        Err(Error::RankOutOfRange)
+    );
+    let wide = WideLayout::new(extents.to_vec(), strides.to_vec(), 0).unwrap();
+    let refusal = CLayout::from_wide(&wide).unwrap_err();
+    assert_eq!(refusal, Error::RankOutOfRange);
+    assert!(
+        refusal.to_string().contains("25"),
+        "refusal must name the cap: {refusal}"
+    );
+    assert_eq!(CAxisValues::new(&[0; 26]), Err(Error::RankOutOfRange));
+    // The general `_any` path is not capped: rank 26 selects it.
+    assert_eq!(
+        RankVariant::select(&[wide.as_ref()], &[]),
+        RankVariant::General
+    );
+    let at_cap = WideLayout::new(vec![1; 25], vec![1; 25], 0).unwrap();
+    assert_eq!(
+        RankVariant::select(&[at_cap.as_ref()], &[]),
+        RankVariant::Fast
+    );
 }

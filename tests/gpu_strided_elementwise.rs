@@ -969,23 +969,24 @@ fn strided_compare_and_select_are_bit_identical_to_the_flat_entries() {
 // --- general path -------------------------------------------------------------------
 
 #[test]
-fn general_symbols_agree_at_low_rank_and_serve_rank_nine() {
+fn general_symbols_agree_at_low_rank_and_serve_rank_above_cap() {
     let session = Session::with_modules(&["elementwise", "arithmetic"]);
-    // Rank 9 has no by-value layout: the planner selects the general variant, and the
-    // general symbol must still equal the flat entry on compact copies.
-    let rank9: Vec<i64> = vec![3, 2, 2, 3, 2, 2, 2, 3, 2];
+    // Rank 26 (MAX_RANK + 1) has no by-value layout: the planner selects the general
+    // variant, and the general symbol must still equal the flat entry on compact copies.
+    let mut rank26: Vec<i64> = vec![3, 2, 2, 3, 2, 2, 2, 3, 2];
+    rank26.extend(vec![1i64; 17]);
     let plan = plan_strided_unary(
         UnaryOp::Exp,
         DType::F64,
         DType::F64,
-        &layout(Kind::Compact, &rank9).0,
-        count(&rank9),
-        &layout(Kind::Permuted, &rank9).0,
-        count(&rank9),
+        &layout(Kind::Compact, &rank26).0,
+        count(&rank26),
+        &layout(Kind::Permuted, &rank26).0,
+        count(&rank26),
     )
     .unwrap();
     assert_eq!(plan.variant, t4a_cuda_kernels::RankVariant::General);
-    for extents in [EXTENTS.to_vec(), rank9] {
+    for extents in [EXTENTS.to_vec(), rank26] {
         run_unary(
             &session,
             (UnaryOp::Sin, DType::F64, DType::F64),

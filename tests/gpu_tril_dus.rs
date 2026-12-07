@@ -342,13 +342,17 @@ fn triangular_views_match_a_cpu_reference_for_every_dtype_and_k() {
 }
 
 #[test]
-fn triangular_views_reach_rank_nine_through_the_general_symbol() {
+fn triangular_views_reach_rank_above_cap_through_the_general_symbol() {
     let session = Session::new("diagonal");
-    // Rank 9 with a non-unit extent on axis 8 (and non-unit extents below it):
-    // the general symbol is the only one that can accept the plan, and its
-    // addressing must reach the ninth axis.
-    let extents = vec![2i64, 3, 2, 2, 2, 2, 2, 2, 3];
-    let strides = permuted_strides(&extents, &[0, 2, 4, 6, 8, 1, 3, 5, 7]);
+    // Rank 26 (MAX_RANK + 1) with a non-unit extent on the highest axis (and
+    // non-unit extents below it): the general symbol is the only one that can
+    // accept the plan, and its addressing must reach the 26th axis.
+    let mut extents = vec![2i64, 3, 2, 2, 2, 2, 2, 2];
+    extents.extend(vec![1i64; 17]);
+    extents.push(3);
+    let mut perm: Vec<usize> = vec![0, 2, 4, 6, 25, 1, 3, 5, 7];
+    perm.extend(8..25);
+    let strides = permuted_strides(&extents, &perm);
     let view = View {
         extents,
         strides,
@@ -389,7 +393,7 @@ fn triangular_views_reach_rank_nine_through_the_general_symbol() {
             k,
             view.count(),
         );
-        assert_eq!(read_bytes(&session, &dst), expected, "rank 9 {symbol}");
+        assert_eq!(read_bytes(&session, &dst), expected, "rank 26 {symbol}");
     }
 }
 
@@ -1119,11 +1123,14 @@ fn dynamic_update_slice_agrees_between_variants_up_to_rank_eight() {
 }
 
 #[test]
-fn dynamic_update_slice_reaches_rank_nine_and_multi_block_windows() {
+fn dynamic_update_slice_reaches_rank_above_cap_and_multi_block_windows() {
     let session = Session::new("window");
-    // Rank 9 with a non-unit extent on axis 8. The general symbol is the only
-    // one that can accept the plan; the operand is 2^8*3 = 768 elements.
-    let out_extents = vec![2i64, 2, 2, 2, 2, 2, 2, 2, 3];
+    // Rank 26 (MAX_RANK + 1) with a non-unit extent on the highest axis. The
+    // general symbol is the only one that can accept the plan; the operand is
+    // 2^8*3 = 768 elements.
+    let mut out_extents = vec![2i64; 8];
+    out_extents.extend(vec![1i64; 17]);
+    out_extents.push(3);
     let out_wide = WideLayout::compact(out_extents.clone()).unwrap();
     let out_count = out_wide.element_count().unwrap();
     assert_eq!(out_count, 768);
@@ -1132,16 +1139,27 @@ fn dynamic_update_slice_reaches_rank_nine_and_multi_block_windows() {
     let out_geometry = Geometry::upload(&session, out_wide.as_ref());
     let out_any = out_geometry.mirror(out_wide.as_ref());
 
+    let mut case1_extents = vec![1i64; 26];
+    case1_extents[25] = 2;
+    let mut case2_extents = vec![1i64, 2, 2, 2, 2, 2, 2, 2];
+    case2_extents.extend(vec![1i64; 17]);
+    case2_extents.push(3);
+    let case2_strides = compact_strides(&case2_extents);
+    let mut case3_extents = vec![2i64; 8];
+    case3_extents.extend(vec![1i64; 17]);
+    case3_extents.push(3);
+    let case3_strides = compact_strides(&case3_extents);
+
     // (update extents, update strides, update offset, starts, multi-block)
     let cases = vec![
         (
-            // Two updates on the ninth axis, at a non-zero offset.
-            vec![1i64, 1, 1, 1, 1, 1, 1, 1, 2],
-            vec![1i64, 1, 1, 1, 1, 1, 1, 1, 1],
+            // Two updates on the 26th axis, at a non-zero offset.
+            case1_extents,
+            vec![1i64; 26],
             5i64,
             {
-                let mut starts = vec![0i64; 9];
-                starts[8] = 100;
+                let mut starts = vec![0i64; 26];
+                starts[25] = 100;
                 starts
             },
             false,
@@ -1149,18 +1167,18 @@ fn dynamic_update_slice_reaches_rank_nine_and_multi_block_windows() {
         (
             // 384 updates: two blocks, and the window origin is clamped on the
             // axes where the update fills the operand extent.
-            vec![1i64, 2, 2, 2, 2, 2, 2, 2, 3],
-            compact_strides(&[1, 2, 2, 2, 2, 2, 2, 2, 3]),
+            case2_extents,
+            case2_strides,
             0,
-            vec![1i64; 9],
+            vec![1i64; 26],
             true,
         ),
         (
-            // 19683 updates: the whole operand, 77 blocks.
-            vec![2i64, 2, 2, 2, 2, 2, 2, 2, 3],
-            compact_strides(&[2, 2, 2, 2, 2, 2, 2, 2, 3]),
+            // 768 updates: the whole operand, 3 blocks.
+            case3_extents,
+            case3_strides,
             0,
-            vec![1i64; 9],
+            vec![1i64; 26],
             true,
         ),
     ];
@@ -1194,7 +1212,7 @@ fn dynamic_update_slice_reaches_rank_nine_and_multi_block_windows() {
             out_len,
             &update_wide,
             update_len,
-            9,
+            26,
         )
         .unwrap();
         assert_eq!(plan.variant, RankVariant::General);
@@ -1228,7 +1246,7 @@ fn dynamic_update_slice_reaches_rank_nine_and_multi_block_windows() {
         assert_eq!(
             read_bytes(&session, &dst),
             expected,
-            "rank 9, {update_count} updates, grid {:?}",
+            "rank 26, {update_count} updates, grid {:?}",
             plan.grid
         );
     }

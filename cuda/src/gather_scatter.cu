@@ -92,10 +92,15 @@ __device__ __forceinline__ void gather_body(void* out_ptr,
       }
       out_index += coordinate * out_layout.strides[out_axis];
       int window_pos = -1;
-#pragma unroll
-      for (int pos = 0; pos < T4A_CUDA_MAX_RANK; ++pos) {
-        if (pos < plan.window_rank && window_pos < 0 && plan.offset_dims[pos] == out_axis) {
+      // Runtime-bounded over `plan.window_rank` rather than unrolled over
+      // `T4A_CUDA_MAX_RANK`: `plan.offset_dims` is in the by-value parameter
+      // bank (indexed LDC), and avoiding nested unrolling over MAX_RANK keeps
+      // compile time bounded when MAX_RANK = 25 (t4a-cuda-kernels#41).
+#pragma unroll 1
+      for (int pos = 0; pos < plan.window_rank; ++pos) {
+        if (plan.offset_dims[pos] == out_axis) {
           window_pos = pos;
+          break;
         }
       }
       if (window_pos >= 0) {
@@ -164,10 +169,13 @@ __device__ __forceinline__ bool scatter_destination(long long flat,
       const long long coordinate = rest % extent;
       rest /= extent;
       int window_pos = -1;
-#pragma unroll
-      for (int pos = 0; pos < T4A_CUDA_MAX_RANK; ++pos) {
-        if (pos < plan.window_rank && window_pos < 0 && plan.update_window_dims[pos] == axis) {
+      // Runtime-bounded over `plan.window_rank` (constant-bank load) to avoid
+      // quadratic/cubic unroll blow-up at T4A_CUDA_MAX_RANK = 25.
+#pragma unroll 1
+      for (int pos = 0; pos < plan.window_rank; ++pos) {
+        if (plan.update_window_dims[pos] == axis) {
           window_pos = pos;
+          break;
         }
       }
       if (window_pos >= 0) {
@@ -190,13 +198,18 @@ __device__ __forceinline__ bool scatter_destination(long long flat,
     if (component < plan.scatter_map_len) {
       const I start = index_component(indices, indices_base, component_stride, component);
       const int axis = static_cast<int>(plan.scatter_dims[component]);
-      long long shape = 1;
-#pragma unroll
-      for (int pos = 0; pos < T4A_CUDA_MAX_RANK; ++pos) {
-        if (pos < plan.window_rank && plan.window_dims[pos] == axis) {
-          shape = t4a_cuda_axis_value(updates_layout.extents, plan.update_window_dims[pos]);
+      int window_pos = -1;
+#pragma unroll 1
+      for (int pos = 0; pos < plan.window_rank; ++pos) {
+        if (plan.window_dims[pos] == axis) {
+          window_pos = pos;
         }
       }
+      const long long shape =
+          window_pos >= 0
+              ? t4a_cuda_axis_value(updates_layout.extents,
+                                    static_cast<int>(plan.update_window_dims[window_pos]))
+              : 1;
       t4a_cuda_axis_add(base, axis,
                         clamp_window_start<I>(
                             start, t4a_cuda_axis_value(out_layout.extents, axis), shape));
@@ -208,13 +221,18 @@ __device__ __forceinline__ bool scatter_destination(long long flat,
 #pragma unroll
   for (int axis = 0; axis < T4A_CUDA_MAX_RANK; ++axis) {
     if (axis < out_layout.rank) {
-      long long shape = 1;
-#pragma unroll
-      for (int pos = 0; pos < T4A_CUDA_MAX_RANK; ++pos) {
-        if (pos < plan.window_rank && plan.window_dims[pos] == axis) {
-          shape = t4a_cuda_axis_value(updates_layout.extents, plan.update_window_dims[pos]);
+      int window_pos = -1;
+#pragma unroll 1
+      for (int pos = 0; pos < plan.window_rank; ++pos) {
+        if (plan.window_dims[pos] == axis) {
+          window_pos = pos;
         }
       }
+      const long long shape =
+          window_pos >= 0
+              ? t4a_cuda_axis_value(updates_layout.extents,
+                                    static_cast<int>(plan.update_window_dims[window_pos]))
+              : 1;
       if (base[axis] + shape > out_layout.extents[axis]) {
         return false;
       }

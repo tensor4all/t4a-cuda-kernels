@@ -371,7 +371,7 @@ fn tags_match_the_msl_header() {
     );
     assert_eq!(
         msl_define(header, "T4A_METAL_MAX_RANK") as usize,
-        t4a_cuda_kernels::MAX_RANK
+        metal::MAX_RANK
     );
     for (op, name) in [
         (BinaryOp::Max, "T4A_METAL_BINARY_MAX"),
@@ -426,13 +426,22 @@ fn tags_match_the_msl_header() {
 
 #[test]
 fn the_layout_mirror_is_the_msl_struct() {
-    assert_eq!(core::mem::size_of::<CLayout>(), metal::LAYOUT_BYTES);
+    // The CUDA mirrors grew to `MAX_RANK = 25` slots in CUDA ABI revision 17; the MSL
+    // structs stay at eight, so the Metal encoders serialise the first eight slots only
+    // and the mirrors are no longer the same size as the MSL structs.
     assert_eq!(core::mem::align_of::<CLayout>(), 8);
+    assert_eq!(core::mem::align_of::<CAxisValues>(), 8);
     assert_eq!(
-        core::mem::size_of::<CAxisValues>(),
+        metal::layout_bytes(&CLayout::new(
+            &t4a_cuda_kernels::Layout::new(&[], &[], 0).unwrap()
+        ))
+        .len(),
+        metal::LAYOUT_BYTES
+    );
+    assert_eq!(
+        metal::axis_values_bytes(&CAxisValues::new(&[]).unwrap()).len(),
         metal::AXIS_VALUES_BYTES
     );
-    assert_eq!(core::mem::align_of::<CAxisValues>(), 8);
 
     let extents = [2i64, 3];
     let strides = [1i64, 2];
@@ -441,9 +450,12 @@ fn the_layout_mirror_is_the_msl_struct() {
     assert_eq!(mirror.rank, 2);
     assert_eq!(mirror.offset, 5);
     assert_eq!(&mirror.extents[..2], &[2, 3]);
-    assert_eq!(&mirror.extents[2..], &[0; 6], "slots past rank are zeroed");
+    assert!(
+        mirror.extents[2..].iter().all(|&slot| slot == 0),
+        "slots past rank are zeroed"
+    );
     assert_eq!(&mirror.strides[..2], &[1, 2]);
-    assert_eq!(&mirror.strides[2..], &[0; 6]);
+    assert!(mirror.strides[2..].iter().all(|&slot| slot == 0));
     let bytes = metal::layout_bytes(&mirror);
     assert_eq!(bytes.len(), metal::LAYOUT_BYTES);
     // Field by field, little-endian, in declaration order: rank, reserved, offset,
@@ -465,11 +477,22 @@ fn the_layout_mirror_is_the_msl_struct() {
     assert_eq!(bytes.len(), metal::AXIS_VALUES_BYTES);
     assert_eq!(&bytes[0..4], &2i32.to_le_bytes());
     assert_eq!(&bytes[8..16], &0i64.to_le_bytes());
-    assert_eq!(
-        CAxisValues::new(&[0; 9]).err(),
-        Some(Error::RankOutOfRange),
-        "a value vector deeper than the mirror is refused"
-    );
+}
+
+#[test]
+#[should_panic(expected = "Metal axis values carry at most 8 entries")]
+fn metal_axis_values_deeper_than_the_msl_struct_are_refused() {
+    // `CAxisValues` holds 25 slots since CUDA ABI revision 17; the MSL struct holds 8,
+    // so the encoder must refuse rather than drop the ninth value.
+    let _ = metal::axis_values_bytes(&CAxisValues::new(&[0; 9]).unwrap());
+}
+
+#[test]
+#[should_panic(expected = "a Metal layout carries at most 8 axes")]
+fn metal_layouts_deeper_than_the_msl_struct_are_refused() {
+    let deep = [1i64; 9];
+    let layout = t4a_cuda_kernels::Layout::new(&deep, &deep, 0).unwrap();
+    let _ = metal::layout_bytes(&CLayout::new(&layout));
 }
 
 #[test]

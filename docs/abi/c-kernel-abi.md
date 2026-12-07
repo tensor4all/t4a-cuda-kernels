@@ -1,4 +1,4 @@
-# C kernel ABI (revision 16)
+# C kernel ABI (revision 17)
 
 Every entry is an `extern "C" __global__` CUDA function in `cuda/src/`. A caller
 loads the compiled module into its own context, looks the symbol up by the name
@@ -22,7 +22,7 @@ and revision; it is documented at the end of this file under "Metal: the
 
 ## Revision
 
-`T4A_CUDA_ABI_REVISION == 16`. Revision 2 added `t4a_cuda_axis_values` and the
+`T4A_CUDA_ABI_REVISION == 17`. Revision 2 added `t4a_cuda_axis_values` and the
 diagonal, windowing and validation-status entries; revision 3 added the reduction
 entries; revision 4 added gather and additive scatter; revision 5 added the dtype
 conversion entry; revision 6 added the elementwise, comparison and
@@ -47,9 +47,11 @@ revision 15 adds the layout-taking elementwise entries (`strided_unary`, `stride
 `strided_compare`, `strided_select`), each with a general-path twin, one new operation-tag
 enum (`t4a_cuda_strided_binary_op`) and no new struct (see "Revision 15");
 revision 16 adds the tiled layout-taking entries `tiled_unary` and `tiled_binary`, with no
-general-path twin, no new struct and no new tag (see "Revision 16").
-**Nothing in revisions 1-10 changed** — the 88 existing symbols, their signatures
-and the nine existing struct layouts are identical. Any
+general-path twin, no new struct and no new tag (see "Revision 16");
+revision 17 raises `T4A_CUDA_MAX_RANK` from 8 to 25 (see "Revision 17"): the four fixed-rank
+by-value PODs grow (`t4a_cuda_layout`, `t4a_cuda_axis_values`, `t4a_cuda_gather_plan`,
+`t4a_cuda_scatter_plan`) — this is a binary ABI break for every consumer — while all symbol
+names, parameter type names, and revision-9 `*_any` struct layouts remain unchanged. Any
 change to a struct layout, an entry signature, an element type
 mapping, a launch contract or a documented numerical topology (which elements a
 reduction combines, and in what order) requires a further revision bump and an entry in the
@@ -59,11 +61,11 @@ compilation/artifact key of any consumer that caches compiled code.
 
 | C type | Size | Align | Notes |
 | --- | --- | --- | --- |
-| `t4a_cuda_layout` | 144 | 8 | by-value launch argument |
+| `t4a_cuda_layout` | 416 | 8 | by-value launch argument |
 | `t4a_cuda_transpose_config` | 16 | 4 | by-value launch argument |
-| `t4a_cuda_axis_values` | 72 | 8 | per-axis runtime values (revision 2) |
-| `t4a_cuda_gather_plan` | 280 | 8 | gather dimension maps (revision 4) |
-| `t4a_cuda_scatter_plan` | 216 | 8 | scatter dimension maps (revision 4) |
+| `t4a_cuda_axis_values` | 208 | 8 | per-axis runtime values (revision 2) |
+| `t4a_cuda_gather_plan` | 824 | 8 | gather dimension maps (revision 4) |
+| `t4a_cuda_scatter_plan` | 624 | 8 | scatter dimension maps (revision 4) |
 | `t4a_cuda_layout_any` | 32 | 8 | revision 9 general-path layout; arrays in device memory |
 | `t4a_cuda_axis_values_any` | 16 | 8 | revision 9 general-path per-axis values |
 | `t4a_cuda_gather_plan_any` | 56 | 8 | revision 9 general-path gather maps |
@@ -72,12 +74,12 @@ compilation/artifact key of any consumer that caches compiled code.
 | `t4a_cuda_c64` | 16 | 8 | interleaved `re, im`; matches `num_complex::Complex64`, not `double2` (align 16) |
 
 ```c
-typedef struct {              /* offsets: rank 0, reserved 4, offset 8, extents 16, strides 80 */
-  int rank;                   /* 0..=8; 0 is a scalar view */
+typedef struct {              /* offsets: rank 0, reserved 4, offset 8, extents 16, strides 216 */
+  int rank;                   /* 0..=25; 0 is a scalar view */
   int reserved;               /* must be 0 */
   long long offset;          /* element offset, may be negative */
-  long long extents[8];
-  long long strides[8];
+  long long extents[25];
+  long long strides[25];
 } t4a_cuda_layout;
 
 typedef struct {
@@ -90,7 +92,7 @@ typedef struct {
 typedef struct {              /* offsets: rank 0, reserved 4, values 8 */
   int rank;                   /* must equal the operation rank */
   int reserved;               /* must be 0 */
-  long long values[8];
+  long long values[25];
 } t4a_cuda_axis_values;
 ```
 
@@ -125,10 +127,10 @@ empty (`len == 0`) and rank-0 (`len == 1`) cases. The two layouts of
 
 ### Fixed-size metadata arrays
 
-Each `long long x[8]` in the PODs above is a slot array of which the first
+Each `long long x[25]` in the PODs above is a slot array of which the first
 `rank` (or `*_len` / `window_rank`) entries are significant. A kernel resolves a
 *runtime* axis with an unrolled masked select
-(`t4a_cuda_axis_value`/`t4a_cuda_axis_add` in the header), which reads all eight
+(`t4a_cuda_axis_value`/`t4a_cuda_axis_add` in the header), which reads all 25
 slots and masks the contribution of the insignificant ones; the coordinate
 vectors a kernel builds for itself are filled completely for the same reason.
 Callers must therefore zero-initialize the whole array -- every facade-side
@@ -390,16 +392,16 @@ F32/F64, `MAX`/`MIN` F32/F64/I32/I64.
 
 ```c
 typedef struct {              /* offsets: rank fields 0-20, window_dims 24, ... */
-  int operand_rank;           /* 1..=8 */
-  int out_rank;               /* 0..=8; a scalar gather has rank 0 */
+  int operand_rank;           /* 1..=25 */
+  int out_rank;               /* 0..=25; a scalar gather has rank 0 */
   int index_vector_dim;       /* 0..=start_indices_rank; == rank when absent */
   int window_rank;            /* number of window positions */
   int start_map_len;          /* equal to the index vector size */
   int reserved;               /* 0 */
-  long long window_dims[8];     /* operand axis per window position */
-  long long offset_dims[8];     /* output axis per window position */
-  long long start_index_map[8]; /* operand axis per start component */
-  long long slice_sizes[8];     /* window extent per operand axis */
+  long long window_dims[25];    /* operand axis per window position */
+  long long offset_dims[25];    /* output axis per window position */
+  long long start_index_map[25]; /* operand axis per start component */
+  long long slice_sizes[25];    /* window extent per operand axis */
 } t4a_cuda_gather_plan;
 
 typedef struct {
@@ -409,9 +411,9 @@ typedef struct {
   int window_rank;
   int scatter_map_len;        /* equal to the index vector size */
   int reserved;
-  long long window_dims[8];         /* operand axis per window position */
-  long long update_window_dims[8];  /* updates axis per window position */
-  long long scatter_dims[8];        /* operand axis per start component */
+  long long window_dims[25];        /* operand axis per window position */
+  long long update_window_dims[25]; /* updates axis per window position */
+  long long scatter_dims[25];       /* operand axis per start component */
 } t4a_cuda_scatter_plan;
 
 void t4a_cuda_gather(void* out, const void* operand, const void* indices,
@@ -1039,10 +1041,13 @@ Geometry contract:
   `pack_gather_plan`, `pack_scatter_plan`, or the equivalent host arithmetic). A
   wrong length is caller UB, like a wrong `rank` in revision 8.
 
-Rank rule: the revision 1-8 symbols accept `0..=8` (`T4A_CUDA_MAX_RANK`) and are
-unchanged; the `_any` symbols accept `0..=INT32_MAX`, bounded in practice by the
-facade's extent-product and address-arithmetic checks and by the launch limits.
-`T4A_CUDA_MAX_RANK` is not raised.
+Rank rule: the revision 1-8 and 15-16 fixed-rank symbols accept `0..=25`
+(`T4A_CUDA_MAX_RANK`; `0..=8` before revision 17); the `_any` symbols accept
+`0..=INT32_MAX`, bounded in practice by the facade's extent-product and
+address-arithmetic checks and by the launch limits. `T4A_CUDA_MAX_RANK` is 25
+from revision 17; a rank above it is the host's `Error::RankOutOfRange`
+("rank exceeds the supported maximum of 25") on the by-value path and selects
+the `_any` symbol on the general path.
 
 Fast/general pairs, per source:
 
@@ -1163,7 +1168,7 @@ are the complete set the facade can request.
 | `t4a_cuda_materialize_strided`, `t4a_cuda_contiguous_to_view`, `t4a_cuda_strided_to_strided`, `t4a_cuda_fill_zero_view` | 32-bit and 64-bit quotient walk of the coordinate decode; the element address, the strides and the offset are 64-bit in both | `len <= INT32_MAX`, where `len` is the logical count and therefore the extent product, so every extent and every quotient fits 32 bits before anything is cast; otherwise the 64-bit decoder runs |
 | every other entry | dtype, plus the op/strategy tags of the reduction and elementwise entries | runtime tags |
 | `t4a_cuda_broadcast_in_dim` | the dimension map is a by-value `t4a_cuda_axis_values` (bounded by `T4A_CUDA_MAX_RANK`) or a device-resident int64 array in the `_any` form | the host: the map is runtime data, never a compiled constant, so one module serves every map of a rank |
-| every rank-walking entry (`t4a_cuda_layout`, `t4a_cuda_axis_values`, gather/scatter plan parameters) | fast path (rank <= 8, unrolled literal subscripts) and general path (`_any` symbol, runtime-bounded walk, geometry in device memory) | the **host** selects the symbol from every participating rank and map length. The variant is therefore host-side, never a launch-uniform branch inside one symbol, and the symbol name is part of the consumer's artifact / prepared-plan key so the two variants cannot share a cached module. Concrete ranks, extents and map lengths stay runtime values in both |
+| every rank-walking entry (`t4a_cuda_layout`, `t4a_cuda_axis_values`, gather/scatter plan parameters) | fast path (rank <= 25, unrolled literal subscripts) and general path (`_any` symbol, runtime-bounded walk, geometry in device memory) | the **host** selects the symbol from every participating rank and map length. The variant is therefore host-side, never a launch-uniform branch inside one symbol, and the symbol name is part of the consumer's artifact / prepared-plan key so the two variants cannot share a cached module. Concrete ranks, extents and map lengths stay runtime values in both |
 
 Rank stays a runtime argument in every entry (the layout POD carries it), and so
 do the reduction split policy, the reduction order and the shuffle topology; none
@@ -1214,7 +1219,7 @@ not reshape the metadata into a device upload to avoid that work.
 The Metal entry set is a second ABI beside the CUDA one, and it is not a
 revision of it: Metal kernels are MSL (`kernel void`, `[[buffer(n)]]`), which is
 not CUDA-source compatible, and `T4A_METAL_ABI_REVISION == 2` is independent of
-`T4A_CUDA_ABI_REVISION == 16`. Header:
+`T4A_CUDA_ABI_REVISION == 17`. Header:
 [`metal/include/t4a/abi.msl`](../../metal/include/t4a/abi.msl). A wrong-vendor
 lookup fails by name, as the vendor-prefix rule requires.
 
@@ -1511,3 +1516,25 @@ it in its own translation unit and instantiates one `__global__` entry per
 (algorithm, operation, dtype), compiling with `--fmad=false`. It is independent of
 `abi.cuh` and includes nothing. The output of an algorithm is frozen: a change in
 output is a new algorithm, not a new revision. See `docs/design/slice-cbrng.md`.
+
+## Revision 17: `T4A_CUDA_MAX_RANK` 8 -> 25
+
+`T4A_CUDA_MAX_RANK` is 25, matching PyTorch's CUDA-kernel limit (`MAX_TENSORINFO_DIMS`), which
+covers the rank-22 contraction of tenferro-rs#2675. Because the four fixed-rank PODs are passed
+by value, this is a binary ABI break and every consumer moves in lockstep.
+
+| POD | revision 16 | revision 17 |
+| --- | ---: | ---: |
+| `t4a_cuda_layout` | 144 | 416 (`16 + 2 * 8 * 25`, `strides` at offset 216) |
+| `t4a_cuda_axis_values` | 72 | 208 (`8 + 8 * 25`) |
+| `t4a_cuda_gather_plan` | 280 | 824 (`24 + 4 * 8 * 25`) |
+| `t4a_cuda_scatter_plan` | 216 | 624 (`24 + 3 * 8 * 25`) |
+
+The largest by-value kernel parameter block is `t4a_cuda_gather` (three pointers, two `int`s,
+three `t4a_cuda_layout`, one `t4a_cuda_gather_plan`, one `long long`): `24 + 8 + 3*416 + 824 + 8
+= 2,112` bytes on 64-bit targets, under the 4 KiB parameter limit. No symbol name or parameter
+type name changes, and the revision-9 `*_any` structs are unchanged. In `cuda/src/gather_scatter.cu`,
+the inner window-position search loops bound by `plan.window_rank` at runtime instead of unrolling
+over `T4A_CUDA_MAX_RANK`, avoiding cubic unroll expansion while keeping `plan` in constant memory
+and `base` in registers. The Metal ABI keeps its own eight-slot structs
+(`T4A_METAL_ABI_REVISION == 2`, `metal::MAX_RANK == 8`).

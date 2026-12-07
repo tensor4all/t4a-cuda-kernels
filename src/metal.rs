@@ -42,6 +42,11 @@ pub const THREADGROUP: u32 = 8 * SIMD_WIDTH;
 /// Independent of [`crate::ABI_REVISION`]: a Metal change does not revize the CUDA
 /// ABI, and the two are never mixed in one module.
 pub const ABI_REVISION: u32 = 2;
+/// Rank limit of the Metal by-value mirrors (`T4A_METAL_MAX_RANK`).
+///
+/// The CUDA `crate::MAX_RANK` moved to 25 in CUDA ABI revision 17; the MSL structs are
+/// unchanged at eight slots, so the Metal planners bound by this constant instead.
+pub const MAX_RANK: usize = 8;
 
 /// The entries this source set serves, with their MSL kernel names.
 ///
@@ -385,7 +390,7 @@ pub fn plan_broadcast_in_dim(
     if dims.len() != input.rank() as usize {
         return Err(crate::Error::RankLength);
     }
-    if dims.len() > crate::MAX_RANK {
+    if dims.len() > MAX_RANK {
         return Err(crate::Error::RankOutOfRange);
     }
     for (src_axis, &dst_axis) in dims.iter().enumerate() {
@@ -457,7 +462,7 @@ pub fn plan_embed_diagonal_copy(
     require_mirror_rank(in_layout)?;
     require_mirror_rank(out_layout)?;
     // The output gains the inserted axis, so it is one rank above the input.
-    if in_layout.rank() as usize + 1 > crate::MAX_RANK {
+    if in_layout.rank() as usize + 1 > MAX_RANK {
         return Err(crate::Error::RankOutOfRange);
     }
     crate::require_axis(axis_a, in_layout.rank())?;
@@ -626,7 +631,7 @@ fn plan_len(dtype: crate::DType, len: i64) -> Result<Plan, crate::Error> {
 
 /// Reject a layout the 144-byte mirror cannot carry.
 fn require_mirror_rank(layout: crate::LayoutRef<'_>) -> Result<(), crate::Error> {
-    if layout.rank() as usize > crate::MAX_RANK {
+    if layout.rank() as usize > MAX_RANK {
         return Err(crate::Error::RankOutOfRange);
     }
     Ok(())
@@ -695,7 +700,7 @@ impl Plan {
 /// [`layout_bytes`] can hand it to `setBytes:`.
 pub fn layout_mirror(layout: crate::LayoutRef<'_>) -> Result<crate::CLayout, crate::Error> {
     let rank = layout.rank() as usize;
-    if rank > crate::MAX_RANK {
+    if rank > MAX_RANK {
         return Err(crate::Error::RankOutOfRange);
     }
     let mut mirror = crate::CLayout {
@@ -725,33 +730,47 @@ pub const AXIS_VALUES_BYTES: usize = 72;
 /// copies the result into the command stream, so it may be dropped as soon as the
 /// launch returns.
 pub fn layout_bytes(mirror: &crate::CLayout) -> Vec<u8> {
+    assert!(
+        mirror.rank >= 0 && mirror.rank as usize <= MAX_RANK,
+        "a Metal layout carries at most {MAX_RANK} axes"
+    );
     let mut bytes = Vec::with_capacity(LAYOUT_BYTES);
     bytes.extend_from_slice(&mirror.rank.to_le_bytes());
     bytes.extend_from_slice(&mirror.reserved.to_le_bytes());
     bytes.extend_from_slice(&mirror.offset.to_le_bytes());
-    for extent in &mirror.extents {
+    // Only the first `MAX_RANK` slots are the MSL struct; `layout_mirror` refuses a
+    // deeper rank, so the slots past them are zero.
+    for extent in &mirror.extents[..MAX_RANK] {
         bytes.extend_from_slice(&extent.to_le_bytes());
     }
-    for stride in &mirror.strides {
+    for stride in &mirror.strides[..MAX_RANK] {
         bytes.extend_from_slice(&stride.to_le_bytes());
     }
-    assert_eq!(bytes.len(), LAYOUT_BYTES, "CLayout is 144 bytes of fields");
+    assert_eq!(
+        bytes.len(),
+        LAYOUT_BYTES,
+        "MSL layout is 144 bytes of fields"
+    );
     bytes
 }
 
 /// Encode a per-axis value mirror as the by-value kernel parameter the MSL header
 /// declares; see [`layout_bytes`] for the encoding rule.
 pub fn axis_values_bytes(values: &crate::CAxisValues) -> Vec<u8> {
+    assert!(
+        values.rank >= 0 && values.rank as usize <= MAX_RANK,
+        "Metal axis values carry at most {MAX_RANK} entries"
+    );
     let mut bytes = Vec::with_capacity(AXIS_VALUES_BYTES);
     bytes.extend_from_slice(&values.rank.to_le_bytes());
     bytes.extend_from_slice(&values.reserved.to_le_bytes());
-    for value in &values.values {
+    for value in &values.values[..MAX_RANK] {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
     assert_eq!(
         bytes.len(),
         AXIS_VALUES_BYTES,
-        "CAxisValues is 72 bytes of fields"
+        "MSL axis values is 72 bytes of fields"
     );
     bytes
 }

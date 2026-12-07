@@ -139,13 +139,13 @@ pub mod source {
 
 /// Rank limit of the fixed-array fast path.
 ///
-/// [`Layout`] (the `Copy`, eight-array form), [`CLayout`] and the revision 1-8
+/// [`Layout`] (the `Copy`, `MAX_RANK`-array form), [`CLayout`] and the revision 1-8
 /// symbols are bounded by it. The general path has no such ceiling: [`LayoutRef`]/
 /// [`WideLayout`] accept any rank and the `_any` symbols carry the geometry in
 /// device memory, selected through [`RankVariant`].
-pub const MAX_RANK: usize = 8;
+pub const MAX_RANK: usize = 25;
 /// Version of the C ABI described by this crate.
-pub const ABI_REVISION: u32 = 16;
+pub const ABI_REVISION: u32 = 17;
 /// Threads per block for the flat (element-wise) entries.
 pub const FLAT_BLOCK: u32 = 256;
 /// Lanes per block for the plane-reduction entries: one 32-lane plane per block.
@@ -291,7 +291,9 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
-            Error::RankOutOfRange => "rank exceeds the supported maximum",
+            Error::RankOutOfRange => {
+                return write!(f, "rank exceeds the supported maximum of {MAX_RANK}");
+            }
             Error::RankLength => "extent/stride count does not match the rank",
             Error::NegativeExtent => "negative extent",
             Error::NegativeCount => "negative element count",
@@ -4564,7 +4566,7 @@ impl From<TransposeConfig> for CTransposeConfig {
 
 // The C header asserts the same numbers; a change here is an ABI revision.
 const _: () = {
-    assert!(core::mem::size_of::<CLayout>() == 144);
+    assert!(core::mem::size_of::<CLayout>() == 416);
     assert!(core::mem::align_of::<CLayout>() == 8);
     assert!(core::mem::offset_of!(CLayout, rank) == 0);
     assert!(core::mem::offset_of!(CLayout, offset) == 8);
@@ -4601,7 +4603,7 @@ impl CAxisValues {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<CAxisValues>() == 72);
+    assert!(core::mem::size_of::<CAxisValues>() == 208);
     assert!(core::mem::align_of::<CAxisValues>() == 8);
     assert!(core::mem::offset_of!(CAxisValues, reserved) == 4);
     assert!(core::mem::offset_of!(CAxisValues, values) == 8);
@@ -4723,10 +4725,10 @@ impl CScatterPlan {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<CGatherPlan>() == 280);
+    assert!(core::mem::size_of::<CGatherPlan>() == 824);
     assert!(core::mem::align_of::<CGatherPlan>() == 8);
     assert!(core::mem::offset_of!(CGatherPlan, window_dims) == 24);
-    assert!(core::mem::size_of::<CScatterPlan>() == 216);
+    assert!(core::mem::size_of::<CScatterPlan>() == 624);
     assert!(core::mem::align_of::<CScatterPlan>() == 8);
     assert!(core::mem::offset_of!(CScatterPlan, window_dims) == 24);
 };

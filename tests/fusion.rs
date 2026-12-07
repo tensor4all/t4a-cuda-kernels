@@ -17,7 +17,7 @@ fn expected_eligible(op: FusionOp, dtype: DType) -> bool {
     }
 }
 
-const ALL_OPS: [FusionOp; 20] = [
+const ALL_OPS: [FusionOp; 27] = [
     FusionOp::Add,
     FusionOp::Mul,
     FusionOp::Div,
@@ -38,6 +38,13 @@ const ALL_OPS: [FusionOp; 20] = [
     FusionOp::Expm1,
     FusionOp::Log1p,
     FusionOp::Erf,
+    FusionOp::Lt,
+    FusionOp::Le,
+    FusionOp::Gt,
+    FusionOp::Ge,
+    FusionOp::Eq,
+    FusionOp::Ne,
+    FusionOp::Select,
 ];
 
 fn instruction(op: FusionOp, operands: &[FusionOperand]) -> FusionInstruction {
@@ -49,6 +56,47 @@ fn instruction(op: FusionOp, operands: &[FusionOperand]) -> FusionInstruction {
 
 /// A plan whose single output is `op(a0, a1, a2)` over three inputs.
 fn single_op(op: FusionOp) -> FusionPlan {
+    if op == FusionOp::Select {
+        // `select(a0 < a1, a1, a2)`: the mask comes from a comparison.
+        return FusionPlan {
+            dtype: DType::F32,
+            inputs: 3,
+            instructions: vec![
+                instruction(
+                    FusionOp::Lt,
+                    &[FusionOperand::Input(0), FusionOperand::Input(1)],
+                ),
+                instruction(
+                    FusionOp::Select,
+                    &[
+                        FusionOperand::Value(0),
+                        FusionOperand::Input(1),
+                        FusionOperand::Input(2),
+                    ],
+                ),
+            ],
+            outputs: vec![FusionOperand::Value(1)],
+        };
+    }
+    if op.is_compare() {
+        // A mask cannot be a live-out, so wrap the comparison in a select.
+        return FusionPlan {
+            dtype: DType::F32,
+            inputs: 2,
+            instructions: vec![
+                instruction(op, &[FusionOperand::Input(0), FusionOperand::Input(1)]),
+                instruction(
+                    FusionOp::Select,
+                    &[
+                        FusionOperand::Value(0),
+                        FusionOperand::Input(0),
+                        FusionOperand::Input(1),
+                    ],
+                ),
+            ],
+            outputs: vec![FusionOperand::Value(1)],
+        };
+    }
     let operands = (0..op.arity() as u32)
         .map(FusionOperand::Input)
         .collect::<Vec<FusionOperand>>();
@@ -385,4 +433,221 @@ fn shared_values_are_computed_once() {
     assert_eq!(multiplications, 8, "one multiply per instruction");
     assert!(emitted.source().contains("out0[index] = v8;"));
     assert!(emitted.source().contains("out1[index] = v4;"));
+}
+
+// --- constants, compare and select ---------------------------------------------
+
+fn c(value: f64) -> FusionOperand {
+    FusionOperand::constant(value)
+}
+
+#[test]
+fn constants_are_accepted_as_any_operand_and_emitted_by_bit_pattern() {
+    // `1 / (1 + exp(-x))` (sigmoid): a constant as lhs of a binary op and as rhs.
+    let sigmoid = |dtype| FusionPlan {
+        dtype,
+        inputs: 1,
+        instructions: vec![
+            instruction(FusionOp::Neg, &[FusionOperand::Input(0)]),
+            instruction(FusionOp::Exp, &[FusionOperand::Value(0)]),
+            instruction(FusionOp::Add, &[c(1.0), FusionOperand::Value(1)]),
+            instruction(FusionOp::Div, &[c(1.0), FusionOperand::Value(2)]),
+        ],
+        outputs: vec![FusionOperand::Value(3)],
+    };
+    for dtype in [DType::F32, DType::F64, DType::C32, DType::C64] {
+        let mut plan = sigmoid(dtype);
+        if !FusionOp::Exp.accepts(dtype) {
+            plan.instructions[1] = instruction(FusionOp::Neg, &[FusionOperand::Value(0)]);
+        }
+        assert!(emit_fusion(&plan).is_ok(), "{dtype:?}");
+    }
+    let f32_source = emit_fusion(&sigmoid(DType::F32)).unwrap();
+    assert!(f32_source
+        .source()
+        .contains(&format!("__int_as_float({:#010x})", 1.0f32.to_bits())));
+    let f64_source = emit_fusion(&sigmoid(DType::F64)).unwrap();
+    assert!(f64_source
+        .source()
+        .contains(&format!("{:#018x}ULL", 1.0f64.to_bits())));
+    let c32 = emit_fusion(&FusionPlan {
+        dtype: DType::C32,
+        inputs: 1,
+        instructions: vec![instruction(
+            FusionOp::Add,
+            &[c(2.0), FusionOperand::Input(0)],
+        )],
+        outputs: vec![FusionOperand::Value(0)],
+    })
+    .unwrap();
+    assert!(c32.source().contains("t4a_cuda_c32{__int_as_float("));
+
+    // Non-finite and signed-zero constants keep their bits; NaN stays a plan value.
+    let special = FusionPlan {
+        dtype: DType::F64,
+        inputs: 1,
+        instructions: vec![instruction(
+            FusionOp::Max,
+            &[FusionOperand::Input(0), c(f64::NEG_INFINITY)],
+        )],
+        outputs: vec![FusionOperand::Value(0), c(-0.0), c(f64::NAN)],
+    };
+    let text = emit_fusion(&special).unwrap();
+    assert!(text
+        .source()
+        .contains(&format!("{:#018x}ULL", f64::NEG_INFINITY.to_bits())));
+    assert!(text
+        .source()
+        .contains(&format!("{:#018x}ULL", (-0.0f64).to_bits())));
+    assert_eq!(special, special.clone());
+
+    // Different constants are different artifacts; the same constant is the same one.
+    let with = |value| FusionPlan {
+        dtype: DType::F64,
+        inputs: 1,
+        instructions: vec![instruction(
+            FusionOp::Mul,
+            &[FusionOperand::Input(0), c(value)],
+        )],
+        outputs: vec![FusionOperand::Value(0)],
+    };
+    let key = |value| emit_fusion(&with(value)).unwrap().key().clone();
+    assert_eq!(key(0.5), key(0.5));
+    assert_ne!(key(0.5), key(0.25));
+    assert_ne!(key(0.0), key(-0.0));
+}
+
+#[test]
+fn compare_and_select_emit_a_bool_mask_and_a_ternary() {
+    let plan = FusionPlan {
+        dtype: DType::F64,
+        inputs: 2,
+        instructions: vec![
+            instruction(FusionOp::Ge, &[FusionOperand::Input(0), c(0.0)]),
+            instruction(
+                FusionOp::Select,
+                &[
+                    FusionOperand::Value(0),
+                    FusionOperand::Input(0),
+                    FusionOperand::Input(1),
+                ],
+            ),
+        ],
+        outputs: vec![FusionOperand::Value(1)],
+    };
+    let emitted = emit_fusion(&plan).unwrap();
+    let source = emitted.source();
+    assert!(source.contains("const bool v2 = (v0 >= "), "{source}");
+    assert!(
+        source.contains("const double v3 = (v2 ? v0 : v1);"),
+        "{source}"
+    );
+    assert!(source.contains("out0[index] = v3;"));
+    // Same-typed operands only: the manifest still describes one dtype.
+    assert_eq!(emitted.manifest().dtype, DType::F64);
+}
+
+#[test]
+fn mask_and_scalar_values_cannot_be_confused() {
+    let cmp = instruction(
+        FusionOp::Lt,
+        &[FusionOperand::Input(0), FusionOperand::Input(1)],
+    );
+    let plan = |instructions: Vec<FusionInstruction>, output| FusionPlan {
+        dtype: DType::F32,
+        inputs: 2,
+        instructions,
+        outputs: vec![output],
+    };
+    // A mask is not a live-out.
+    assert_eq!(
+        emit_fusion(&plan(vec![cmp.clone()], FusionOperand::Value(0))),
+        Err(Error::FusionOperand)
+    );
+    // A mask is not an arithmetic operand.
+    assert_eq!(
+        emit_fusion(&plan(
+            vec![
+                cmp.clone(),
+                instruction(FusionOp::Add, &[FusionOperand::Value(0), c(1.0)])
+            ],
+            FusionOperand::Value(1)
+        )),
+        Err(Error::FusionOperand)
+    );
+    // A select's condition must be a mask, not a scalar input or constant ...
+    for condition in [FusionOperand::Input(0), c(1.0)] {
+        assert_eq!(
+            emit_fusion(&plan(
+                vec![instruction(
+                    FusionOp::Select,
+                    &[condition, FusionOperand::Input(0), FusionOperand::Input(1)]
+                )],
+                FusionOperand::Value(0)
+            )),
+            Err(Error::FusionOperand)
+        );
+    }
+    // ... and a select's branches must be scalars, not masks.
+    for position in [1usize, 2] {
+        let mut operands = vec![
+            FusionOperand::Value(0),
+            FusionOperand::Input(0),
+            FusionOperand::Input(1),
+        ];
+        operands[position] = FusionOperand::Value(0);
+        assert_eq!(
+            emit_fusion(&plan(
+                vec![cmp.clone(), instruction(FusionOp::Select, &operands)],
+                FusionOperand::Value(1)
+            )),
+            Err(Error::FusionOperand),
+            "branch {position}"
+        );
+    }
+    // A compare takes scalars: no mask-of-mask.
+    assert_eq!(
+        emit_fusion(&plan(
+            vec![
+                cmp.clone(),
+                instruction(FusionOp::Eq, &[FusionOperand::Value(0), c(1.0)])
+            ],
+            FusionOperand::Input(0)
+        )),
+        Err(Error::FusionOperand)
+    );
+    // Compare and select are real-only.
+    for dtype in [DType::C32, DType::C64] {
+        let mut complex = plan(vec![cmp.clone()], FusionOperand::Input(0));
+        complex.dtype = dtype;
+        assert_eq!(emit_fusion(&complex), Err(Error::FusionEligibility));
+    }
+}
+
+#[test]
+fn gelu_tanh_and_relu_shapes_fit_the_vocabulary() {
+    // gelu_tanh(x) = 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))); relu via select.
+    let x = FusionOperand::Input(0);
+    let v = FusionOperand::Value;
+    let plan = FusionPlan {
+        dtype: DType::F64,
+        inputs: 1,
+        instructions: vec![
+            instruction(FusionOp::Mul, &[x, x]),              // x^2
+            instruction(FusionOp::Mul, &[v(0), x]),           // x^3
+            instruction(FusionOp::Mul, &[c(0.044715), v(1)]), // k x^3
+            instruction(FusionOp::Add, &[x, v(2)]),           // inner
+            instruction(FusionOp::Mul, &[c(0.797_884_560_802_865_4), v(3)]),
+            instruction(FusionOp::Tanh, &[v(4)]),
+            instruction(FusionOp::Add, &[c(1.0), v(5)]),
+            instruction(FusionOp::Mul, &[c(0.5), x]),
+            instruction(FusionOp::Mul, &[v(7), v(6)]),
+            instruction(FusionOp::Gt, &[x, c(0.0)]),
+            instruction(FusionOp::Select, &[v(9), x, c(0.0)]),
+        ],
+        outputs: vec![v(8), v(10)],
+    };
+    let emitted = emit_fusion(&plan).unwrap();
+    assert_eq!(emitted.manifest().outputs, 2);
+    assert!(emitted.source().contains("const bool v10 = "));
 }

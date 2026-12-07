@@ -453,11 +453,18 @@ fn nan_min(lhs: f64, rhs: f64) -> f64 {
 
 /// Evaluate a real plan at one element in `f64`, with the ABI's ordered rules.
 fn real_reference(plan: &FusionPlan, inputs: &[f64]) -> Vec<f64> {
+    // A mask is held as 1.0 / 0.0 here; the plan validator guarantees a mask only ever
+    // reaches the condition of a `Select`.
+    let literal = |bits: u64| match plan.dtype {
+        DType::F32 => f64::from(f64::from_bits(bits) as f32),
+        _ => f64::from_bits(bits),
+    };
     let mut values: Vec<f64> = Vec::with_capacity(plan.instructions.len());
     for fused in &plan.instructions {
         let arg = |position: usize| match fused.operands[position] {
             FusionOperand::Input(index) => inputs[index as usize],
             FusionOperand::Value(index) => values[index as usize],
+            FusionOperand::Const(bits) => literal(bits),
         };
         let lhs = arg(0);
         let result = match fused.op {
@@ -490,6 +497,19 @@ fn real_reference(plan: &FusionPlan, inputs: &[f64]) -> Vec<f64> {
             FusionOp::Expm1 => lhs.exp_m1(),
             FusionOp::Log1p => lhs.ln_1p(),
             FusionOp::Erf => erf(lhs),
+            FusionOp::Lt => f64::from(lhs < arg(1)),
+            FusionOp::Le => f64::from(lhs <= arg(1)),
+            FusionOp::Gt => f64::from(lhs > arg(1)),
+            FusionOp::Ge => f64::from(lhs >= arg(1)),
+            FusionOp::Eq => f64::from(lhs == arg(1)),
+            FusionOp::Ne => f64::from(lhs != arg(1)),
+            FusionOp::Select => {
+                if lhs != 0.0 {
+                    arg(1)
+                } else {
+                    arg(2)
+                }
+            }
             FusionOp::Conj => panic!("Conj is not a real operation"),
         };
         values.push(result);
@@ -499,6 +519,7 @@ fn real_reference(plan: &FusionPlan, inputs: &[f64]) -> Vec<f64> {
         .map(|operand| match *operand {
             FusionOperand::Input(index) => inputs[index as usize],
             FusionOperand::Value(index) => values[index as usize],
+            FusionOperand::Const(bits) => literal(bits),
         })
         .collect()
 }
@@ -637,6 +658,7 @@ macro_rules! complex_reference {
                     match fused.operands[position] {
                         FusionOperand::Input(index) => inputs[index as usize],
                         FusionOperand::Value(index) => values[index as usize],
+                        FusionOperand::Const(bits) => (f64::from_bits(bits) as $f, 0.0),
                     }
                 };
                 let (re, im) = arg(0);
@@ -664,6 +686,7 @@ macro_rules! complex_reference {
                 .map(|operand| match *operand {
                     FusionOperand::Input(index) => inputs[index as usize],
                     FusionOperand::Value(index) => values[index as usize],
+                    FusionOperand::Const(bits) => (f64::from_bits(bits) as $f, 0.0),
                 })
                 .collect()
         }
@@ -1538,7 +1561,12 @@ fn emitted_source_compiles_under_nvrtc_verbatim() {
     // defects this test found are fixed in the canonical header (the offset assertions
     // are skipped under `__CUDACC_RTC__`, and the value-form complex division is a pair
     // of overloads), so this check runs on the pristine text like every other test.
-    for plan in [real_main_plan(DType::F64), complex_chain_plan(DType::C64)] {
+    for plan in [
+        real_main_plan(DType::F64),
+        complex_chain_plan(DType::C64),
+        activation_plan(DType::F32),
+        compare_plan(DType::F64),
+    ] {
         let emitted = emit_fusion(&plan).unwrap();
         assert_eq!(
             emitted.source().matches("#include").count(),
@@ -1552,5 +1580,209 @@ fn emitted_source_compiles_under_nvrtc_verbatim() {
                 plan.dtype
             )
         });
+    }
+}
+
+// --- constants, compare and select --------------------------------------------
+
+fn constant(value: f64) -> FusionOperand {
+    FusionOperand::constant(value)
+}
+
+/// The #2971 activation composites over one input `x`, all live out of one launch:
+/// `y0 = sigmoid(x) = 1 / (1 + exp(-x))`, `y1 = silu(x) = x * sigmoid(x)`,
+/// `y2 = gelu_tanh(x) = 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))`,
+/// `y3 = relu(x) = select(x > 0, x, 0)`, `y4 = exp(1)` (a constant under a unary op),
+/// `y5 = select(0 < x, 3, -3)` (constants as compare lhs and both select branches).
+fn activation_plan(dtype: DType) -> FusionPlan {
+    let x = input(0);
+    FusionPlan {
+        dtype,
+        inputs: 1,
+        instructions: vec![
+            instruction(FusionOp::Neg, &[x]),                       // v1 = -x
+            instruction(FusionOp::Exp, &[value(0)]),                // v2
+            instruction(FusionOp::Add, &[constant(1.0), value(1)]), // v3 = 1 + v2
+            instruction(FusionOp::Div, &[constant(1.0), value(2)]), // v4 sigmoid
+            instruction(FusionOp::Mul, &[x, value(3)]),             // v5 silu
+            instruction(FusionOp::Mul, &[x, x]),                    // v6 = x^2
+            instruction(FusionOp::Mul, &[value(5), x]),             // v7 = x^3
+            instruction(FusionOp::Mul, &[constant(0.044715), value(6)]), // v8
+            instruction(FusionOp::Add, &[x, value(7)]),             // v9
+            instruction(
+                FusionOp::Mul,
+                &[constant(0.797_884_560_802_865_4), value(8)],
+            ), // v10
+            instruction(FusionOp::Tanh, &[value(9)]),               // v11
+            instruction(FusionOp::Add, &[value(10), constant(1.0)]), // v12 (const rhs)
+            instruction(FusionOp::Mul, &[constant(0.5), x]),        // v13
+            instruction(FusionOp::Mul, &[value(12), value(11)]),    // v14 gelu_tanh
+            instruction(FusionOp::Gt, &[x, constant(0.0)]),         // v15 mask
+            instruction(FusionOp::Select, &[value(14), x, constant(0.0)]), // v16 relu
+            instruction(FusionOp::Exp, &[constant(1.0)]),           // v17 = e
+            instruction(FusionOp::Lt, &[constant(0.0), x]),         // v18 mask
+            instruction(
+                FusionOp::Select,
+                &[value(17), constant(3.0), constant(-3.0)],
+            ), // v19
+        ],
+        outputs: vec![
+            value(3),
+            value(4),
+            value(13),
+            value(15),
+            value(16),
+            value(18),
+        ],
+    }
+}
+
+/// `y_k = select(cmp_k(a, b), 1, -1)` for `<, <=, >, >=, ==, !=`, plus the NaN-sensitive
+/// `y6 = select(a < b, a, b)` (a plain min that returns `b` on any NaN).
+fn compare_plan(dtype: DType) -> FusionPlan {
+    let a = input(0);
+    let b = input(1);
+    let ops = [
+        FusionOp::Lt,
+        FusionOp::Le,
+        FusionOp::Gt,
+        FusionOp::Ge,
+        FusionOp::Eq,
+        FusionOp::Ne,
+    ];
+    let mut instructions = Vec::new();
+    let mut outputs = Vec::new();
+    for op in ops {
+        let mask = instructions.len() as u32;
+        instructions.push(instruction(op, &[a, b]));
+        instructions.push(instruction(
+            FusionOp::Select,
+            &[value(mask), constant(1.0), constant(-1.0)],
+        ));
+        outputs.push(value(mask + 1));
+    }
+    let mask = instructions.len() as u32;
+    instructions.push(instruction(FusionOp::Lt, &[a, b]));
+    instructions.push(instruction(FusionOp::Select, &[value(mask), a, b]));
+    outputs.push(value(mask + 1));
+    FusionPlan {
+        dtype,
+        inputs: 2,
+        instructions,
+        outputs,
+    }
+}
+
+#[test]
+fn fused_activations_with_constants_and_select_match_the_cpu_reference() {
+    let mut consumer = Consumer::new();
+    for (dtype, tolerance) in [(DType::F32, 1e-4), (DType::F64, 1e-12)] {
+        let plan = activation_plan(dtype);
+        let emitted = emit_fusion(&plan).unwrap();
+        let (_, function) = consumer.prepare(&emitted, &options());
+        for len in EXTENTS {
+            // Negative, positive and exactly-zero x, so both select branches run.
+            let mut column = spread(len as usize, -2.2, 2.2);
+            if len > 2 {
+                column[0] = 0.0;
+            }
+            let wide = vec![column];
+            let (rows, exact) = match dtype {
+                DType::F64 => (
+                    run_rows(&consumer, function, dtype, &wide, 6, len),
+                    wide.clone(),
+                ),
+                _ => {
+                    let narrow_inputs = narrow(&wide);
+                    (
+                        run_rows(&consumer, function, dtype, &narrow_inputs, 6, len),
+                        widen(&narrow_inputs),
+                    )
+                }
+            };
+            check_rows(
+                &format!("{dtype:?} len {len}"),
+                &plan,
+                &exact,
+                &rows,
+                tolerance,
+            );
+            // Both branches of the selects really ran.
+            assert!(
+                rows[3].iter().any(|&v| v == 0.0),
+                "relu never took the zero branch"
+            );
+            assert!(
+                rows[3].iter().any(|&v| v > 0.0),
+                "relu never took the x branch"
+            );
+            if len > 2 {
+                assert!(rows[5].contains(&3.0) && rows[5].contains(&-3.0));
+            }
+            assert!(rows[4]
+                .iter()
+                .all(|&v| relative(v, std::f64::consts::E, tolerance)));
+        }
+    }
+}
+
+#[test]
+fn fused_compares_follow_the_ordered_ieee_rules() {
+    let mut consumer = Consumer::new();
+    let nan = f64::NAN;
+    // Less, equal and greater pairs, NaN on either side and on both, signed zeros, and
+    // infinities.
+    let a = [
+        1.0f64,
+        2.0,
+        3.0,
+        nan,
+        1.0,
+        nan,
+        0.0,
+        -0.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        5.0,
+    ];
+    let b = [
+        2.0f64,
+        2.0,
+        1.0,
+        1.0,
+        nan,
+        nan,
+        -0.0,
+        0.0,
+        f64::INFINITY,
+        1.0,
+        5.0,
+    ];
+    for dtype in [DType::F32, DType::F64] {
+        let plan = compare_plan(dtype);
+        let emitted = emit_fusion(&plan).unwrap();
+        let (_, function) = consumer.prepare(&emitted, &options());
+        let wide = vec![a.to_vec(), b.to_vec()];
+        let len = a.len() as i64;
+        let rows = match dtype {
+            DType::F64 => run_rows(&consumer, function, dtype, &wide, 7, len),
+            _ => run_rows(&consumer, function, dtype, &narrow(&wide), 7, len),
+        };
+        // `check_rows` shares the reference with the other tests; the NaN rows are also
+        // pinned by hand so the reference cannot agree with the kernel by construction.
+        check_rows(&format!("{dtype:?}"), &plan, &wide, &rows, 0.0);
+        let at = |row: usize, index: usize| rows[row][index];
+        // a = NaN, b = 1: every ordered compare is false, `!=` is true.
+        for row in [0, 1, 2, 3, 4] {
+            assert_eq!(at(row, 3), -1.0, "{dtype:?} row {row} with a NaN lhs");
+            assert_eq!(at(row, 4), -1.0, "{dtype:?} row {row} with a NaN rhs");
+            assert_eq!(at(row, 5), -1.0, "{dtype:?} row {row} with two NaNs");
+        }
+        for index in [3, 4, 5] {
+            assert_eq!(at(5, index), 1.0, "{dtype:?} `!=` with a NaN at {index}");
+        }
+        // -0 == +0, and `select(a < b, a, b)` returns b when either side is NaN.
+        assert_eq!((at(4, 6), at(4, 7)), (1.0, 1.0));
+        assert!(rows[6][3] == 1.0 && rows[6][4].is_nan() && rows[6][5].is_nan());
     }
 }

@@ -34,7 +34,7 @@ WebGPU-only baked-layout variant.
 pub enum FusionOp { Add, Mul, Div, Neg, Abs, Conj, Max, Min, Clamp,
                     Exp, Log, Sin, Cos, Tanh, Sqrt, Rsqrt, Pow, Expm1, Log1p, Erf }
 
-pub enum FusionOperand { Input(u32), Value(u32) }   // Value = instruction index
+pub enum FusionOperand { Input(u32), Value(u32), Const(u64) }   // Value = instruction index; Const = f64 bits
 
 pub struct FusionInstruction { pub op: FusionOp, pub operands: Vec<FusionOperand> }
 
@@ -65,6 +65,31 @@ repeated/backward reference is rejected.
 `plan_fused` computes the flat launch for each *runtime* `len` with the same checked
 grid arithmetic as the other flat entries. Reusing a prepared artifact means reusing
 the code and its bindings, never a stale grid: the geometry follows `len`.
+
+### 2.1 Constants, compare and select (extension)
+
+Added for the nn activation composites (tenferro-rs #2971: sigmoid, silu, gelu,
+gelu_tanh), which need literals and a branch.
+
+- **Constants.** `FusionOperand::Const(u64)` holds the bits of one `f64`
+  (`FusionOperand::constant(x)` builds it). A constant is legal as any operand of any
+  op and as a live-out. The existing description carried no typed constant, so a
+  single `f64` field is the smallest change that serves F32 (rounded to nearest `f32`),
+  F64 and, as `(x, 0)`, C32/C64. Bits rather than `f64` keep `FusionOperand`, the plan
+  and the artifact key `Eq`/`Hash` and make NaN payloads and `-0.0` part of the plan
+  exactly. The emitted literal is the bit pattern (`__int_as_float(0x..)` /
+  `__longlong_as_double(0x..)`), so no decimal round trip can change it and the
+  constant is part of the source and therefore of the key.
+- **Compare.** `Lt, Le, Gt, Ge, Eq, Ne` take two scalars and yield a *mask*
+  (`const bool`). Real dtypes only. They are the plain C++ operators: ordered
+  (false on NaN) except `Ne`, which is true if either side is NaN; `-0 == +0`.
+- **Select.** `Select(mask, on_true, on_false)` is the ternary `mask ? a : b`, with two
+  same-dtype scalar operands. Real dtypes only.
+- **Typing.** The plan validator tracks two value kinds. A mask may appear only as the
+  first operand of `Select`; every other operand, including both branches, is a
+  scalar; a mask is never a live-out (it is not a buffer element). A violation is
+  `Error::FusionOperand`; a compare or select on a complex dtype is
+  `Error::FusionEligibility`. No new `Error` variant.
 
 ## 3. Emitted source
 

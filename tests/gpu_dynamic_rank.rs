@@ -1723,7 +1723,10 @@ fn linalg_aux_twins_agree() {
         let batches: i64 = extents[2..].iter().product::<i64>().max(1);
         let k = 2i64;
         let geom = geometry(&session, &layout);
-        let pivots: Vec<i32> = (0..(k * batches)).map(|index| (index % 4) as i32).collect();
+        // LAPACK pivots are 1-based; a 0 would index row -1.
+        let pivots: Vec<i32> = (0..(k * batches))
+            .map(|index| (index % 4) as i32 + 1)
+            .collect();
         let pivots_buf = upload(&session, &pivots);
         let input = f64_source(&session, count);
         let fast_dst = target(&session, count);

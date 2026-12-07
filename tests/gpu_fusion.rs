@@ -1712,10 +1712,13 @@ fn fused_activations_with_constants_and_select_match_the_cpu_reference() {
                 rows[3].iter().any(|&v| v == 0.0),
                 "relu never took the zero branch"
             );
-            assert!(
-                rows[3].iter().any(|&v| v > 0.0),
-                "relu never took the x branch"
-            );
+            // At len 1 the only element is x = lo < 0, so only the zero branch runs.
+            if len > 2 {
+                assert!(
+                    rows[3].iter().any(|&v| v > 0.0),
+                    "relu never took the x branch"
+                );
+            }
             if len > 2 {
                 assert!(rows[5].contains(&3.0) && rows[5].contains(&-3.0));
             }

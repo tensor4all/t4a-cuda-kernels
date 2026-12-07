@@ -1712,7 +1712,16 @@ fn fused_activations_with_constants_and_select_match_the_cpu_reference() {
                 rows[3].iter().any(|&v| v == 0.0),
                 "relu never took the zero branch"
             );
-            // At len 1 the only element is x = lo < 0, so only the zero branch runs.
+            // Per element: relu takes the x branch iff x > 0, else the zero branch.
+            // At len 1 the only element is x = lo < 0, so this still checks the zero
+            // branch there; the "both branches ran" claim needs more than one element.
+            for (index, &x) in exact[0].iter().enumerate() {
+                let expected = if x > 0.0 { x } else { 0.0 };
+                assert_eq!(
+                    rows[3][index], expected,
+                    "{dtype:?} len {len}: relu at element {index} (x = {x})"
+                );
+            }
             if len > 2 {
                 assert!(
                     rows[3].iter().any(|&v| v > 0.0),

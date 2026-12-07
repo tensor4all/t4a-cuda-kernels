@@ -1451,7 +1451,7 @@ so its planner additionally refuses `len > u32::MAX / 2`: the component position
 
 ## Random number header (no ABI revision)
 
-`cuda/include/t4a/cbrng.cuh` (`source::CBRNG_HEADER`, `T4A_CBRNG_REVISION == 1`) is a
+`cuda/include/t4a/cbrng.cuh` (`source::CBRNG_HEADER`, `T4A_CBRNG_REVISION == 2`) is a
 header of device functions and templates, not an entry set: it adds no symbol,
 struct or `Entry` and does not change `T4A_CUDA_ABI_REVISION`. A consumer includes
 it in its own translation unit and instantiates one `__global__` entry per

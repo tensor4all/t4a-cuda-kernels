@@ -540,7 +540,7 @@ element read at index 0, `2` `rhs` is one element read at index 0:
 | 1 | `MIN` | F32/F64/I32/I64 | 0,1,2 | as `MAX` with `<=` |
 | 2 | `POW` | F32/F64 | 0,1,2 | `powf`/`pow` |
 | 3 | `REM` | F32/F64 | 0,1,2 | `fmodf`/`fmod`; a zero result keeps the dividend's sign |
-| 4 | `MUL` | F32/F64/I32/I64/C32/C64 | 1,2 | `lhs*rhs`, integers wrap; the both-elementwise form is `t4a_cuda_mul` |
+| 4 | `MUL` | F32/F64/I32/I64/C32/C64 | 1,2 | `lhs*rhs`, integers wrap; the both-elementwise form is `t4a_cuda_mul` (F32/F64/C32/C64: `t4a_cuda_mul_unfused`) |
 | 5 | `DIV_COMPLEX` | C32/C64 | 0 | scale-robust division over `2 * len` interleaved components |
 | 6 | `DIV_CHECKED` | I32/I64 | 0,1,2 | `y==0` → `err=1`, out `0`; `y==-1` → wrapping `-x`; else `x/y` |
 | 7 | `REM_CHECKED` | I32/I64 | 0,1,2 | `y==0` → `err=1`, out `0`; `y==-1` → out `0`; else `x - (x/y)*y` |
@@ -882,7 +882,7 @@ value helpers the new entries call).
 
 | Tag | Dtypes | Per-element formula (the flat entry it mirrors) |
 | --- | --- | --- |
-| `ADD`, `SUB`, `MUL` | F32, F64, I32, I64, C32, C64 | `t4a_cuda_add` / `t4a_cuda_sub` / `t4a_cuda_mul` (`t4a_cuda_add`, `t4a_cuda_sub`, `t4a_cuda_mul`; wrapping integers) |
+| `ADD`, `SUB`, `MUL` | F32, F64, I32, I64, C32, C64 | `t4a_cuda_add` / `t4a_cuda_sub` / `t4a_cuda_mul` (`t4a_cuda_add`, `t4a_cuda_sub`, `t4a_cuda_mul`; wrapping integers) (F32/F64/C32/C64: `t4a_cuda_mul_unfused`) |
 | `DIV` | F32, F64, C32, C64 | real: `lhs / rhs` (`t4a_cuda_div`, `t4a_cuda_binary` `DIV`); complex: the scaled Baudin-Smith division `t4a_cuda_div_complex_parts_at` (`t4a_cuda_binary` `DIV_COMPLEX`) |
 | `MAX`, `MIN` | F32, F64, I32, I64 | `t4a_cuda_binary` `MAX` / `MIN` |
 | `POW`, `REM` | F32, F64 | `t4a_cuda_binary` `POW` / `REM` |

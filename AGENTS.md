@@ -32,14 +32,32 @@ dtype set is f32 + Complex32 only.
   [tensor4all agent rules](https://github.com/tensor4all/tensor4all-agent-rules/blob/main/rules/index.md)
   (`common/performance.md`, `common/provenance.md`, `rust/performance.md`) before
   implementing.
-- Plan the slice in `docs/design/` before code, and run the independent review
-  (`independent-review` skill, `openai/gpt-6.1-sol`) on the plan before
-  implementing and on the finished diff before opening a PR.
+- Plan the slice in `docs/design/` before code, and get an independent review from
+  a different provider or model family on the plan before implementing and on the
+  finished diff before opening a PR. The review is posted as a normal PR review or
+  comment and the merge gate reads it, not a model name.
 - Verify against [the review checklist](docs/review-checklist.md) — in
   particular section 2, parallelism: a kernel that compiles and matches a small
   CPU reference proves nothing about whether any thread beyond the first runs.
 - Ported code keeps its derivation notice and the upstream license text; new
   files are `MIT OR Apache-2.0`.
+
+## Review and merge gate
+
+The required check is the organization's common **`verdict at head`**
+(`.github/workflows/xreview-labels.yml`, which calls
+`tensor4all/.github/.github/workflows/xreview-labels.yml@main`). It is
+model-name independent: it accepts a cross-provider review whose body carries a
+line-initial `VERDICT: APPROVE` (or `VERDICT: CHANGES`) and a line naming the head
+it reviewed, `Reviewed head: `<sha>``. A review of an older head does not count, and
+a push makes the check red again until the new head is approved.
+
+The rules that follow, for anyone contributing here:
+
+- Do not present a review under a model name you did not write.
+- Do not build a gate marker by hand to make a gate pass.
+- When a gate will not pass, stop and return to the owner: no bypass, no admin
+  merge, no pretend comment.
 
 ## Commands
 

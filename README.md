@@ -154,6 +154,19 @@ and, for Metal, on the local M5 Max (`cargo test --features gpu-tests-metal`), a
 recorded in `docs/worklogs/`; this repository has no hosted GPU gate, by
 design rather than by omission.
 
+## Review and merge gate
+
+The required check is the organization's common **`verdict at head`**
+([`.github/workflows/xreview-labels.yml`](.github/workflows/xreview-labels.yml),
+which calls `tensor4all/.github/.github/workflows/xreview-labels.yml@main`). It is
+model-name independent: it accepts a cross-provider review whose body carries a
+line-initial `VERDICT: APPROVE` (or `VERDICT: CHANGES`) and a line naming the head
+it reviewed, `Reviewed head: `<sha>``. A review of an older head does not count, and
+a push makes the check red again until the new head is approved.
+
+Nobody may hand-write a model name or a marker to pass a gate, and a gate that will
+not pass goes back to the owner: no bypass, no admin merge, no pretend comment.
+
 ## Related repositories
 
 - [t4a-gpu-backend](https://github.com/tensor4all/t4a-gpu-backend): execution foundations, including t4a-cuda-runtime.

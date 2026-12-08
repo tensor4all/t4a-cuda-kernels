@@ -79,30 +79,61 @@ jobs:
           # `gh api` fails the whole call and the old `|| true` turned that into "no review" (found in review of
           # 65f18b2). A failed query now fails the gate instead of reporting a missing review.
           pages=$(gh api --paginate --slurp "repos/$REPO/issues/$NUMBER/comments?per_page=100")
-          reviews=$(printf '%s' "$pages" | jq -r --argjson allowed "$allowed" \
-            '.[][] | select(([.user.login] | inside($allowed)) and (.body | contains("gpt-6.1-sol adversarial review"))) | .body')
-          count=$(printf '%s' "$reviews" | grep -c 'gpt-6.1-sol adversarial review' || true)
-          echo "trusted review comments carrying the marker: $count"
 
+          # --- BEGIN REVIEW PARSER ---
           # For each trusted review: the head it names and its verdict counts. The verdict matters: a review that
           # says NEEDS_CHANGES: 1 is still a review of the head, and counting it as approval would let a blocked PR
           # merge (review of cff8d23). The *last* review naming this head is the one that counts, so a re-review
           # after a fix replaces the earlier verdict. A missing count is not "0": it is unreadable and fails closed.
-          matched=no; last_crit=; last_needs=; last_sha=
-          if [ "$count" -gt 0 ]; then
-            while IFS=$'\t' read -r sha crit needs; do
-              [ -n "${sha:-}" ] || continue
-              case "$head" in
-                "$sha"*) matched=yes; last_crit="$crit"; last_needs="$needs"; last_sha="$sha" ;;
-              esac
-            done < <(printf '%s' "$pages" | jq -r --argjson allowed "$allowed" '
-              def count($k): ((capture($k + ": (?<v>none|[0-9]+)") // {}) | .v // "?") | if . == "none" then "0" else . end;
+          #
+          # Hardening (#51):
+          # - The marker is matched only at the start of a line (plain `gpt-6.1-sol adversarial review` or the
+          #   `<!-- gpt-6.1-sol adversarial review ... -->` header written by `scripts/gpt_review.sh`), so a
+          #   comment that quotes the marker mid-line does not count as a review.
+          # - Fields are delimited by `\x1f` (unit separator, non-whitespace in `IFS`), so an empty `sha` keeps
+          #   its column instead of collapsing `\t0\t0` and shifting counts left into `sha`.
+          # - `sha` is validated against `^[0-9a-f]{7,40}$` before comparison; malformed or empty rows are skipped.
+          # - Prefix matching uses literal prefix stripping (`[ "${head#"$sha"}" != "$head" ]`), never globbing.
+          extract_review_rows() {
+            local pages="$1"
+            local allowed="$2"
+            printf '%s' "$pages" | jq -r --argjson allowed "$allowed" '
+              def has_marker:
+                (. // "") | split("\n") | any(test("^(<!-- )?gpt-6.1-sol adversarial review"));
+              def count($k):
+                ((. // "" | capture($k + ": (?<v>none|[0-9]+)(?![0-9A-Za-z_.])") // {}) | .v // "?")
+                | if . == "none" then "0" else . end;
               .[][]
-              | select(([.user.login] | inside($allowed)) and (.body | contains("gpt-6.1-sol adversarial review")))
-              | [ ((.body | (capture("Reviewed head: `(?<s>[0-9a-f]{7,40})`") // {}) | .s // "")),
-                  (.body | count("CRITICAL")), (.body | count("NEEDS_CHANGES")) ]
-              | @tsv')
+              | select(([.user.login // ""] | inside($allowed)) and (.body | has_marker))
+              | [ ((.body // "" | (capture("Reviewed head: `(?<s>[0-9a-f]{7,40})`") // {}) | .s // "")),
+                  (.body | count("CRITICAL")),
+                  (.body | count("NEEDS_CHANGES")) ]
+              | join("\u001f")'
+          }
+
+          match_review_rows() {
+            local LC_ALL=C
+            local head="$1"
+            local sha crit needs
+            row_count=0; match_count=0; matched=no; last_crit=; last_needs=; last_sha=
+            while IFS=$'\x1f' read -r sha crit needs; do
+              row_count=$((row_count + 1))
+              [[ "${sha:-}" =~ ^[0-9a-f]{7,40}$ ]] || continue
+              if [ "${head#"$sha"}" != "$head" ]; then
+                match_count=$((match_count + 1))
+                matched=yes; last_crit="$crit"; last_needs="$needs"; last_sha="$sha"
+              fi
+            done
+          }
+          # --- END REVIEW PARSER ---
+
+          rows=$(extract_review_rows "$pages" "$allowed")
+          if [ -n "$rows" ]; then
+            match_review_rows "$head" <<< "$rows"
+          else
+            row_count=0; match_count=0; matched=no; last_crit=; last_needs=; last_sha=
           fi
+          echo "trusted review comments carrying the marker: $row_count"
 
           if [ "$matched" = yes ] && [ "$last_crit" = 0 ] && [ "$last_needs" = 0 ]; then
             verdict=yes

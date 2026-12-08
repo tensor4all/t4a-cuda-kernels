@@ -60,6 +60,9 @@ jobs:
       - name: Host tests (no CUDA, no Metal device)
         run: cargo test -j 4 --locked
 
+      - name: Review gate parser regression tests
+        run: bash scripts/test-gpt-review-gate.sh
+
       - name: Compile the device test suites (no device needed)
         run: |
           cargo test -j 4 --locked --features gpu-tests --no-run

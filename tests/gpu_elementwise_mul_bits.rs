@@ -5,7 +5,7 @@
 //! for `float` and `double`, so an F32/F64 MUL was still "as `--fmad` decides".
 //! The header now returns `__fmul_rn` / `__dmul_rn` there. This test pins the
 //! result from the outside: every entry that promises bit identity — the flat
-//! `t4a_cuda_mul`, the `t4a_cuda_binary` MUL arm, `t4a_cuda_strided_binary`, its
+//! `t4a_cuda_mul`, `t4a_cuda_strided_binary`, its
 //! `_any` form and `t4a_cuda_tiled_binary` — must return exactly the Rust product
 //! `a * b` (a single IEEE multiply, never contracted by rustc), bit for bit.
 //!
@@ -15,9 +15,13 @@
 //! asserted here is the unfused one, so a MUL that a consumer could contract into
 //! an addition cannot pass.
 //!
+//! The `t4a_cuda_binary` MUL arm serves the scalar sides only (the both-elementwise
+//! form is `t4a_cuda_mul`, `docs/abi/c-kernel-abi.md`), so it is pinned separately,
+//! with each operand pair's single element as the scalar on either side.
+//!
 //! Parallelism: the domain is 3417 elements (67 * 51, 11 blocks of 256 at the
 //! tiled grid, not a multiple of 256), every entry covers its whole domain, and
-//! all five entries must agree with each other and with the host.
+//! all four both-elementwise entries must agree with each other and with the host.
 //!
 //! Run with `cargo test -j 16 --features gpu-tests --test gpu_elementwise_mul_bits`;
 //! requires a CUDA device.
@@ -96,29 +100,26 @@ fn every_entry(
     let rhs_buf = written(session, rhs);
     let mut out = Vec::new();
 
-    // The flat entries: `t4a_cuda_mul` (the arithmetic module) and the
-    // `t4a_cuda_binary` MUL arm.
-    for (name, slots_for) in [("t4a_cuda_mul", 0u8), ("t4a_cuda_binary", 1u8)] {
+    // The flat entry `t4a_cuda_mul`. The both-elementwise form belongs to it alone:
+    // `t4a_cuda_binary` MUL serves the scalar sides only (`BinaryOp::accepts`), and
+    // its arm is pinned by `binary_mul_scalar_side_is_the_host_product`.
+    {
         let buffer = written(session, &vec![SENTINEL; lhs.len()]);
-        let word = written(session, &0u32.to_ne_bytes());
         let mut slots = vec![
             Slot::ptr(&buffer),
             Slot::ptr(&lhs_buf),
             Slot::ptr(&rhs_buf),
             Slot::i32(dtype.tag()),
+            Slot::i64(len),
         ];
-        let plan = if slots_for == 0 {
-            slots.push(Slot::i64(len));
-            plan_elementwise(Entry::Mul, dtype, len).unwrap()
-        } else {
-            slots.push(Slot::i32(BinaryOp::Mul.tag()));
-            slots.push(Slot::i32(ScalarSide::Both.tag()));
-            slots.push(Slot::i64(len));
-            slots.push(Slot::ptr(&word));
-            plan_binary(BinaryOp::Mul, dtype, ScalarSide::Both, len).unwrap()
-        };
-        launch(session.function(name), &plan, session.stream(), &mut slots);
-        out.push((name, read_bytes(session, &buffer)));
+        let plan = plan_elementwise(Entry::Mul, dtype, len).unwrap();
+        launch(
+            session.function("t4a_cuda_mul"),
+            &plan,
+            session.stream(),
+            &mut slots,
+        );
+        out.push(("t4a_cuda_mul", read_bytes(session, &buffer)));
     }
 
     // The layout-taking entries, on the compact layout: the fast strided form on
@@ -243,5 +244,83 @@ fn real_mul_is_the_host_product_bit_for_bit() {
                  (element 0: single product +inf, fused consumer FLT_MAX/DBL_MAX)"
             );
         }
+    }
+}
+
+/// `t4a_cuda_binary` MUL with a one-element scalar operand on either side, against
+/// the host product, bit for bit. `array` is the full operand, `scalars` the values
+/// each taken once as the single element.
+fn binary_mul_scalar_side<T: Copy + std::ops::Mul<Output = T>>(
+    session: &Session,
+    dtype: DType,
+    array: &[T],
+    scalars: &[T],
+) {
+    let len = array.len() as i64;
+    let array_buf = written(session, &ne_bytes(array));
+    for &scalar in scalars {
+        let scalar_buf = written(session, &ne_bytes(&[scalar]));
+        for side in [ScalarSide::Left, ScalarSide::Right] {
+            let (lhs, rhs) = match side {
+                ScalarSide::Left => (&scalar_buf, &array_buf),
+                _ => (&array_buf, &scalar_buf),
+            };
+            let host: Vec<T> = array
+                .iter()
+                .map(|&x| {
+                    if side == ScalarSide::Left {
+                        scalar * x
+                    } else {
+                        x * scalar
+                    }
+                })
+                .collect();
+            let buffer = written(session, &vec![SENTINEL; array.len() * dtype.size()]);
+            let word = written(session, &0u32.to_ne_bytes());
+            let mut slots = vec![
+                Slot::ptr(&buffer),
+                Slot::ptr(lhs),
+                Slot::ptr(rhs),
+                Slot::i32(dtype.tag()),
+                Slot::i32(BinaryOp::Mul.tag()),
+                Slot::i32(side.tag()),
+                Slot::i64(len),
+                Slot::ptr(&word),
+            ];
+            let plan = plan_binary(BinaryOp::Mul, dtype, side, len).unwrap();
+            launch(
+                session.function("t4a_cuda_binary"),
+                &plan,
+                session.stream(),
+                &mut slots,
+            );
+            assert_eq!(
+                read_bytes(session, &buffer),
+                ne_bytes(&host),
+                "t4a_cuda_binary Mul {dtype:?} {side:?}: the host product, bit for bit"
+            );
+        }
+    }
+}
+
+#[test]
+fn binary_mul_scalar_side_is_the_host_product() {
+    let session = Session::with_modules(&["elementwise", "arithmetic"]);
+    let len = count(&EXTENTS) as usize;
+    let lhs32: Vec<f32> = (0..len).map(|i| LHS32[i % LHS32.len()]).collect();
+    binary_mul_scalar_side(&session, DType::F32, &lhs32, &RHS32);
+    let lhs64: Vec<f64> = (0..len).map(|i| LHS64[i % LHS64.len()]).collect();
+    binary_mul_scalar_side(&session, DType::F64, &lhs64, &RHS64);
+}
+
+/// Host-only: the facade refuses the both-elementwise `t4a_cuda_binary` MUL, which
+/// belongs to `t4a_cuda_mul`, and accepts the scalar sides.
+#[test]
+fn plan_binary_mul_both_is_refused_and_scalar_sides_are_planned() {
+    for dtype in [DType::F32, DType::F64] {
+        assert!(plan_binary(BinaryOp::Mul, dtype, ScalarSide::Both, 8).is_err());
+        assert!(plan_binary(BinaryOp::Mul, dtype, ScalarSide::Left, 8).is_ok());
+        assert!(plan_binary(BinaryOp::Mul, dtype, ScalarSide::Right, 8).is_ok());
+        assert!(plan_elementwise(Entry::Mul, dtype, 8).is_ok());
     }
 }

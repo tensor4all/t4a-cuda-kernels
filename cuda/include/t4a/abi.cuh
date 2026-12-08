@@ -723,8 +723,10 @@ __device__ __forceinline__ t4a_cuda_c64 t4a_cuda_mul<t4a_cuda_c64>(t4a_cuda_c64 
 // contractible side of the same operands: `FLT_MAX * 2.0 + (-FLT_MAX)` is `FLT_MAX`
 // through the fused emitter and `+inf` through the elementwise entries.)
 //
-// An integer MUL is an exact wrapping multiply with nothing to contract, so the
-// generic form is t4a_cuda_mul. Reductions, the fused emitter, the coefficient
+// Only the *integer* MUL is an exact wrapping multiply with nothing to contract,
+// so only it uses the generic form below, t4a_cuda_mul; the float and double
+// dtypes are pinned by the __fmul_rn / __dmul_rn specialisations and the complex
+// ones by the _rn component forms. Reductions, the fused emitter, the coefficient
 // blend of the combined entries and the linear algebra kernels keep
 // t4a_cuda_mul (and their bits) unchanged.
 template <typename T>

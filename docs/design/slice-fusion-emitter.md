@@ -126,9 +126,7 @@ extern "C" __global__ void t4a_fused_elementwise(
 - **Contraction.** The emitted chain is ordinary CUDA C++, so the compiler may
   contract `a*b + c` into an FMA; the per-op revision-6 launches give the same
   freedom inside one op. Fused and separate launches therefore use the same tolerance
-  contract, not bit equality, and a caller that needs bit parity with a separate
-  launch passes `--fmad=false` (the option string is part of the key, so the two
-  configurations never share an artifact).
+  contract, not bit equality; a caller that needs bit parity with a separate launch must compile both with `--fmad=false` *and* use only `Add`, `Sub`, `Mul`, `Div` (real), `Neg`, `Conj`, `Max`, `Min`, `Clamp`, `Abs` (the operations whose entry is an `_rn` form or an exact predicate); the transcendental helpers (`exp`, `log`, `sin`, `cos`, `tanh`, `sqrt`, `rsqrt`, `expm1`, `log1p`, `erf`, `pow`) and the scaled complex division are not bit-exact between two launches even with `--fmad=false`.
 - Integer and Bool dtypes are not eligible (the baseline fuses none), and complex
   payloads use the component forms with the robust division.
 

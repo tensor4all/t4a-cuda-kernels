@@ -44,7 +44,7 @@ contraction with explicit `fma` intrinsics; review showed it would split the fla
 revision 16 then showed a non-NaN one-ulp difference (t4a-cuda-kernels#55): the compiler had fused `lhs.im * rhs.re` into
 the imaginary part in the strided body and `lhs.re * rhs.im` in the tiled one. The `MUL` of the flat, strided and
 tiled entries is now `t4a_cuda_mul_unfused` (`abi.cuh`), with no FMA at all: `_rn` products and sums, which no
-compiler pass contracts, so it is also the `--fmad=false` result and does not split from the fused emitter there.
+compiler pass contracts, so it is also the `--fmad=false` result, and under `--fmad=false` it does not split from the fused emitter's `t4a_cuda_mul` (a NaN's sign and payload may differ, which the ABI already leaves unspecified).
 
 The real dtypes were pinned by the review of t4a-cuda-kernels#60: for F32/F64 the same function returned the
 contractible `lhs * rhs` (`mul.f32`, no `.rn`), so an F32/F64 `MUL` was still "as `--fmad` decides" and the bit-identity

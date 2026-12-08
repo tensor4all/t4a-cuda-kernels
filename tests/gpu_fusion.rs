@@ -1707,15 +1707,26 @@ fn fused_activations_with_constants_and_select_match_the_cpu_reference() {
                 &rows,
                 tolerance,
             );
-            // Both branches of the selects really ran.
-            assert!(
-                rows[3].iter().any(|&v| v == 0.0),
-                "relu never took the zero branch"
-            );
-            assert!(
-                rows[3].iter().any(|&v| v > 0.0),
-                "relu never took the x branch"
-            );
+            // The branches the fixture can reach really ran. A single element (len 1) is
+            // `spread`'s first value, -2.2: it can only take relu's zero branch, so it is
+            // asserted to take exactly that; every longer column holds both signs and must
+            // take both (a fixture that cannot reach a branch fails here, never skips).
+            if len == 1 {
+                assert!(exact[0][0] < 0.0, "len 1 fixture must be negative");
+                assert!(
+                    rows[3].iter().all(|&v| v == 0.0),
+                    "relu of a negative single element must take the zero branch"
+                );
+            } else {
+                assert!(
+                    rows[3].iter().any(|&v| v == 0.0),
+                    "relu never took the zero branch"
+                );
+                assert!(
+                    rows[3].iter().any(|&v| v > 0.0),
+                    "relu never took the x branch"
+                );
+            }
             if len > 2 {
                 assert!(rows[5].contains(&3.0) && rows[5].contains(&-3.0));
             }

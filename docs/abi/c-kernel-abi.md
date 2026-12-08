@@ -1127,8 +1127,11 @@ extern "C" __global__ void t4a_fused_elementwise(
 - Fused and separate launches use the same numerical contract. A chain compiled with
   FMA contraction may differ from the same chain of per-operation launches at the
   tolerance level, including where a contraction turns an intermediate overflow into
-  a finite result; a caller that needs bit parity with separate launches passes
-  `--fmad=false`, and the option string is part of the artifact key.
+  a finite result; a caller that needs bit parity with separate launches must compile both with
+  `--fmad=false` *and* use only `Add`, `Sub`, `Mul`, `Div` (real), `Neg`, `Conj`, `Max`, `Min`, `Clamp`, `Abs`
+  (the operations whose entry is an `_rn` form or an exact predicate); the transcendental helpers (`exp`, `log`,
+  `sin`, `cos`, `tanh`, `sqrt`, `rsqrt`, `expm1`, `log1p`, `erf`, `pow`) and the scaled complex division are not
+  bit-exact between two launches even with `--fmad=false`. The option string is part of the artifact key.
 
 ## Overlap and aliasing
 

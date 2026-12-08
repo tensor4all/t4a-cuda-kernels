@@ -702,6 +702,64 @@ __device__ __forceinline__ t4a_cuda_c64 t4a_cuda_mul<t4a_cuda_c64>(t4a_cuda_c64 
   return value;
 }
 
+// The elementwise MUL of the flat (t4a_cuda_mul, t4a_cuda_binary), strided and
+// tiled entries, with every rounding pinned. For the complex form: four products
+// and two sums, each rounded to nearest on its own. The `_rn` intrinsics are
+// never contracted into an FMA, by NVVM or by ptxas, whatever `--fmad` says.
+//
+// t4a_cuda_mul above leaves `a*b - c*d` and `a*d + b*c` to the compiler, which
+// may fuse either product of each sum, and chooses per inlined kernel body: on
+// CUDA 12.6 / sm_80 the strided body fused `lhs.im * rhs.re` into the imaginary
+// part and the tiled body fused `lhs.re * rhs.im`, so the two entries differed by
+// one ulp (t4a-cuda-kernels#55). Entries that promise bit-identical results to
+// each other must not depend on that choice, so they all call this. The pinned
+// result is also the `--fmad=false` result and the ordinary host product.
+//
+// A real MUL is one product, but an *unpinned* one: `lhs * rhs` becomes `mul.f32`
+// and stays free to be contracted into whatever consumer the body is inlined into,
+// so its rounding is not the host's for every body. `__fmul_rn` / `__dmul_rn` carry
+// their intrinsic flag and are never fused, so the elementwise F32 and F64 MUL is
+// the host product whatever `--fmad` says. (tests/gpu_fusion.rs records the
+// contractible side of the same operands: `FLT_MAX * 2.0 + (-FLT_MAX)` is `FLT_MAX`
+// through the fused emitter and `+inf` through the elementwise entries.)
+//
+// Only the *integer* MUL is an exact wrapping multiply with nothing to contract,
+// so only it uses the generic form below, t4a_cuda_mul; the float and double
+// dtypes are pinned by the __fmul_rn / __dmul_rn specialisations and the complex
+// ones by the _rn component forms. Reductions, the fused emitter, the coefficient
+// blend of the combined entries and the linear algebra kernels keep
+// t4a_cuda_mul (and their bits) unchanged.
+template <typename T>
+__device__ __forceinline__ T t4a_cuda_mul_unfused(T lhs, T rhs) {
+  return t4a_cuda_mul<T>(lhs, rhs);
+}
+
+template <>
+__device__ __forceinline__ float t4a_cuda_mul_unfused<float>(float lhs, float rhs) {
+  return __fmul_rn(lhs, rhs);
+}
+
+template <>
+__device__ __forceinline__ double t4a_cuda_mul_unfused<double>(double lhs, double rhs) {
+  return __dmul_rn(lhs, rhs);
+}
+
+template <>
+__device__ __forceinline__ t4a_cuda_c32 t4a_cuda_mul_unfused<t4a_cuda_c32>(t4a_cuda_c32 lhs,
+                                                                         t4a_cuda_c32 rhs) {
+  t4a_cuda_c32 value = {__fsub_rn(__fmul_rn(lhs.re, rhs.re), __fmul_rn(lhs.im, rhs.im)),
+                        __fadd_rn(__fmul_rn(lhs.re, rhs.im), __fmul_rn(lhs.im, rhs.re))};
+  return value;
+}
+
+template <>
+__device__ __forceinline__ t4a_cuda_c64 t4a_cuda_mul_unfused<t4a_cuda_c64>(t4a_cuda_c64 lhs,
+                                                                         t4a_cuda_c64 rhs) {
+  t4a_cuda_c64 value = {__dsub_rn(__dmul_rn(lhs.re, rhs.re), __dmul_rn(lhs.im, rhs.im)),
+                        __dadd_rn(__dmul_rn(lhs.re, rhs.im), __dmul_rn(lhs.im, rhs.re))};
+  return value;
+}
+
 // Index values of the dynamic-slice starts tensor. Truncation matches the
 // baseline's cast, but the baseline validates float starts before the launch, so
 // a fractional or nonfinite start is a caller error rather than data.

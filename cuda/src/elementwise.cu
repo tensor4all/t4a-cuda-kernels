@@ -189,7 +189,7 @@ __device__ __forceinline__ F binary_float_value(int op, F l, F r) {
       result = t4a_cuda_fmod(l, r);
       break;
     case T4A_CUDA_BINARY_MUL:
-      result = l * r;
+      result = t4a_cuda_mul_unfused<F>(l, r);
       break;
     case T4A_CUDA_BINARY_DIV:
       result = l / r;
@@ -326,7 +326,7 @@ __device__ __forceinline__ void binary_complex_body(void* out, const void* lhs, 
     } else if (op == T4A_CUDA_BINARY_SUB) {
       result = t4a_cuda_sub<C>(l, r);
     } else {
-      result = t4a_cuda_mul<C>(l, r);
+      result = t4a_cuda_mul_unfused<C>(l, r);
     }
     static_cast<C*>(out)[index] = result;
     return;
@@ -832,7 +832,7 @@ __device__ __forceinline__ F strided_binary_float(int op, F l, F r) {
     case T4A_CUDA_STRIDED_BINARY_SUB:
       return t4a_cuda_sub<F>(l, r);
     case T4A_CUDA_STRIDED_BINARY_MUL:
-      return t4a_cuda_mul<F>(l, r);
+      return t4a_cuda_mul_unfused<F>(l, r);
     case T4A_CUDA_STRIDED_BINARY_DIV:
       return t4a_cuda_div<F>(l, r);
     case T4A_CUDA_STRIDED_BINARY_MAX:
@@ -880,7 +880,7 @@ __device__ __forceinline__ C strided_binary_complex(int op, C l, C r) {
     case T4A_CUDA_STRIDED_BINARY_SUB:
       return t4a_cuda_sub<C>(l, r);
     case T4A_CUDA_STRIDED_BINARY_MUL:
-      return t4a_cuda_mul<C>(l, r);
+      return t4a_cuda_mul_unfused<C>(l, r);
     case T4A_CUDA_STRIDED_BINARY_DIV:
       return t4a_cuda_div_complex(l, r);
     default:

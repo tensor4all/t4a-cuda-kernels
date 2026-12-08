@@ -177,8 +177,18 @@ offset and the batch stride stay runtime scalars.
 ### Arithmetic semantics
 
 - Float and complex arithmetic are IEEE; no fast-math, no flush-to-zero. FMA
-  contraction is the compiler default, so results match a CPU reference within
-  tolerance, not bit-for-bit.
+  contraction is the compiler default (`--fmad=true`), so results match a CPU
+  reference within tolerance, not bit-for-bit. Two cases are pinned instead, and
+  only these two: the elementwise `MUL` of the flat (`t4a_cuda_mul`,
+  `t4a_cuda_binary`), strided (`t4a_cuda_strided_binary`, including `_any`) and
+  tiled (`t4a_cuda_tiled_binary`) entries is `t4a_cuda_mul_unfused`, which rounds
+  every operation on its own (`__fmul_rn`/`__fsub_rn`/`__fadd_rn`,
+  `__dmul_rn`/`__dsub_rn`/`__dadd_rn`) for F32, F64, C32 and C64 and therefore
+  equals the host's `a * b` (and `(ac - bd, ad + bc)`) whatever `--fmad` says; see
+  "Bit identity" in Revision 15. Every other entry that multiplies — the fused
+  emitter, the reductions, the linear-algebra kernels and the coefficient blend of
+  `t4a_cuda_combined_strided` / `_any` — keeps the contractible `t4a_cuda_mul` and
+  still contracts as `--fmad` decides.
 - Integer add/sub/mul wrap (two's-complement via unsigned arithmetic). No other
   integer operation is exported.
 - Bool is a byte holding 0 or 1; only movement entries accept it.
@@ -530,7 +540,7 @@ element read at index 0, `2` `rhs` is one element read at index 0:
 | 1 | `MIN` | F32/F64/I32/I64 | 0,1,2 | as `MAX` with `<=` |
 | 2 | `POW` | F32/F64 | 0,1,2 | `powf`/`pow` |
 | 3 | `REM` | F32/F64 | 0,1,2 | `fmodf`/`fmod`; a zero result keeps the dividend's sign |
-| 4 | `MUL` | F32/F64/I32/I64/C32/C64 | 1,2 | `lhs*rhs`, integers wrap; the both-elementwise form is `t4a_cuda_mul` |
+| 4 | `MUL` | F32/F64/I32/I64/C32/C64 | 1,2 | `lhs*rhs`, integers wrap; the both-elementwise form is `t4a_cuda_mul` (F32/F64/C32/C64: `t4a_cuda_mul_unfused`) |
 | 5 | `DIV_COMPLEX` | C32/C64 | 0 | scale-robust division over `2 * len` interleaved components |
 | 6 | `DIV_CHECKED` | I32/I64 | 0,1,2 | `y==0` → `err=1`, out `0`; `y==-1` → wrapping `-x`; else `x/y` |
 | 7 | `REM_CHECKED` | I32/I64 | 0,1,2 | `y==0` → `err=1`, out `0`; `y==-1` → out `0`; else `x - (x/y)*y` |
@@ -872,7 +882,7 @@ value helpers the new entries call).
 
 | Tag | Dtypes | Per-element formula (the flat entry it mirrors) |
 | --- | --- | --- |
-| `ADD`, `SUB`, `MUL` | F32, F64, I32, I64, C32, C64 | `t4a_cuda_add` / `t4a_cuda_sub` / `t4a_cuda_mul` (`t4a_cuda_add`, `t4a_cuda_sub`, `t4a_cuda_mul`; wrapping integers) |
+| `ADD`, `SUB`, `MUL` | F32, F64, I32, I64, C32, C64 | `t4a_cuda_add` / `t4a_cuda_sub` / `t4a_cuda_mul` (`t4a_cuda_add`, `t4a_cuda_sub`, `t4a_cuda_mul`; wrapping integers) (F32/F64/C32/C64: `t4a_cuda_mul_unfused`) |
 | `DIV` | F32, F64, C32, C64 | real: `lhs / rhs` (`t4a_cuda_div`, `t4a_cuda_binary` `DIV`); complex: the scaled Baudin-Smith division `t4a_cuda_div_complex_parts_at` (`t4a_cuda_binary` `DIV_COMPLEX`) |
 | `MAX`, `MIN` | F32, F64, I32, I64 | `t4a_cuda_binary` `MAX` / `MIN` |
 | `POW`, `REM` | F32, F64 | `t4a_cuda_binary` `POW` / `REM` |
@@ -890,11 +900,28 @@ value helpers the new entries call).
   revision-14 golden documents the same class): the GPU's `FMUL`/`FFMA`/`DMUL`/`DFMA`
   propagate one input NaN chosen by operand position, and the compiler may commute a
   product's operands differently in two bodies. A NaN result is a NaN in both; a
-  non-NaN result is bit-identical. Both entries must be compiled with the same
-  options: the complex `MUL` (`a*b - c*d`) contracts as `--fmad` decides, for the flat
-  entry, the strided entry and the fused emitter alike, and
+  non-NaN result is bit-identical. The elementwise `MUL` of the flat, strided and
+  tiled entries is `t4a_cuda_mul_unfused`, pinned for all four dtypes it serves:
+  - Complex (`__fmul_rn`/`__fsub_rn`/`__fadd_rn`, `__dmul_rn`/`__dsub_rn`/`__dadd_rn`):
+    four products and two sums, each rounded on its own, which neither NVVM nor
+    ptxas contracts. Its result therefore does not depend on `--fmad` or on the
+    kernel body it is inlined into, and equals the host's `(ac - bd, ad + bc)`.
+    (Until t4a-cuda-kernels#55 it was the plain `a*b - c*d`, and the compiler fused
+    a different product into the imaginary part of the strided and the tiled body:
+    one ulp apart.)
+  - Real (`__fmul_rn` for F32, `__dmul_rn` for F64): one product, and it is the
+    host's single multiply, not the fused-consumer value. `FLT_MAX * 2.0` is `+inf`
+    here; a consumer that fused `FLT_MAX * 2.0 + (-FLT_MAX)` would get `FLT_MAX`.
+    (Until the review of t4a-cuda-kernels#60 the real dtypes fell through to the
+    contractible form.)
+  - Integer: `t4a_cuda_mul`, an exact wrapping multiply, which has nothing to
+    contract.
+  The fused emitter, the reductions, the linear-algebra kernels and the coefficient
+  blend of `t4a_cuda_combined_strided` / `_any` keep the contractible
+  `t4a_cuda_mul`, so they are equal to these entries at the tolerance level only.
   `tests/gpu_strided_elementwise.rs` checks contraction-sensitive operands under the
-  default options.
+  default options for C32/C64, and `tests/gpu_elementwise_mul_bits.rs` checks the
+  host product bit for bit for F32/F64 across all five entries.
 - **Destination.** `out_layout` must be a destination (no stride-zero axis with
   extent greater than one; the planner's `require_destination`); it may be permuted,
   offset or reversed. Operands are read-only and may overlap each other. `out` may
@@ -1100,8 +1127,11 @@ extern "C" __global__ void t4a_fused_elementwise(
 - Fused and separate launches use the same numerical contract. A chain compiled with
   FMA contraction may differ from the same chain of per-operation launches at the
   tolerance level, including where a contraction turns an intermediate overflow into
-  a finite result; a caller that needs bit parity with separate launches passes
-  `--fmad=false`, and the option string is part of the artifact key.
+  a finite result; a caller that needs bit parity with separate launches must compile both with
+  `--fmad=false` *and* use only `Add`, `Sub`, `Mul`, `Div` (real), `Neg`, `Conj`, `Max`, `Min`, `Clamp`, `Abs`
+  (the operations whose entry is an `_rn` form or an exact predicate); the transcendental helpers (`exp`, `log`,
+  `sin`, `cos`, `tanh`, `sqrt`, `rsqrt`, `expm1`, `log1p`, `erf`, `pow`) and the scaled complex division are not
+  bit-exact between two launches even with `--fmad=false`. The option string is part of the artifact key.
 
 ## Overlap and aliasing
 

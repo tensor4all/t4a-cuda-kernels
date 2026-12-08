@@ -142,7 +142,7 @@ records the rule instead of pinning one vendor's choice.
   zero cross terms, so the tags were deleted instead); and `fill_zero_view` cannot have a
   stride-zero destination. Its delete list (`ReducePartials`, `FillOne`, `Mixed*` and
   two of four cliff families) is decision 6.
-- Post-implementation, the repository's gate: **GPT-6.1 Sol** (`openai/gpt-6.1-sol`,
+- Post-implementation, the independent review: **GPT-6.1 Sol** (`openai/gpt-6.1-sol`,
   read-only, separate process), verdict **CHANGES**, one blocker and eight importants.
   Each was verified against the source before anything changed:
   - BLOCKER a view destination's `bytes` used `element_count()`, so `[2]` with stride 2

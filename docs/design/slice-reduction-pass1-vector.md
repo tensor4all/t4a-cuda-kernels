@@ -197,9 +197,13 @@ against a CPU `f64` reference, every op of §3 × F32/F64/I32/I64 where the op s
 
 ## 7. Review
 
-The repository asks for an independent `openai/gpt-6.1-sol` review through the
-`independent-review` skill. That skill is not installed on this host. A fresh-context reviewer
-agent stands in, and the substitution is stated in the PR.
+The repository asks for an independent review of the plan before implementation and of the
+finished diff before a pull request. It has to come from another provider or model family than
+the one that wrote the change, and the merge gate reads its verdict, not a model name: the
+required check is the organization's common `verdict at head` (see
+[README "Review and merge gate"](../README.md#review-and-merge-gate)). The `independent-review`
+skill named in [`AGENTS.md`](../../AGENTS.md) was not installed on this host; a fresh-context
+reviewer agent stood in, and the substitution is stated in the PR.
 
 ## 8. Outcome (measured)
 

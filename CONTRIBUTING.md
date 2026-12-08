@@ -22,6 +22,12 @@ This file only records what is specific to `t4a-cuda-kernels`:
   model, driver and toolkit versions, the exact command and the observed result.
 - **Local gate**: `cargo test --locked` (the CPU-only suite), plus `cargo test --locked --features gpu-tests` on a
   machine with a device when the change touches a kernel.
+- **Merge gate**: the organization's common `verdict at head` check
+  (`.github/workflows/xreview-labels.yml`, the shared `xreview-labels` workflow in `tensor4all/.github`). It is
+  model-name independent: a cross-provider review whose body carries a line-initial `VERDICT: APPROVE` and a line
+  naming the head it reviewed, `Reviewed head: `<sha>``, opens it for that head only. Nobody may hand-write a model
+  name or a gate marker to pass it; a gate that will not pass goes back to the owner (no bypass, no admin merge, no
+  pretend comment).
 
 ## Anything here that departs from the shared rules
 

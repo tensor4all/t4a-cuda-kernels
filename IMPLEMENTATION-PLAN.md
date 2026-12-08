@@ -504,7 +504,7 @@ different model family), read-only `pi --print` process, `scripts/pi_review.sh`,
 | DELETE | `ReducePartials`, `FillOne`, `Mixed*`, two of the four cliff families | All four applied (24 kernels instead of 26) |
 | NOT CHECKED | MSL text does not exist yet; publish chain missing from the plan | The device lane is the MSL check; §8 records the chain |
 
-**Post-implementation diff review — `openai/gpt-6.1-sol` (repository gate, independent
+**Post-implementation diff review — `openai/gpt-6.1-sol` (independent
 read-only `pi --print` process), verdict `VERDICT: CHANGES`, one BLOCKER + eight
 IMPORTANT + seven MINOR.** Every finding was checked against the source before
 anything changed; all are addressed, none was dismissed:

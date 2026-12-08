@@ -159,7 +159,7 @@ jobs:
               | [ ((.body // "" | (capture("Reviewed head: `(?<s>[0-9a-f]{7,40})`") // {}) | .s // "")),
                   (.body | count("CRITICAL")),
                   (.body | count("NEEDS_CHANGES")) ]
-              | join("\u001f")'
+              | join("\u001f")'   # jq decodes \u001f to byte 0x1f; match_review_rows splits on IFS=$'\x1f': keep them equal
           }
 
           match_review_rows() {
@@ -176,14 +176,20 @@ jobs:
               fi
             done
           }
+
+          # Glue used by the step and by the tests alike: sets row_count, match_count, matched, last_*.
+          evaluate_reviews() {
+            local head="$1" pages="$2" allowed="$3" rows
+            rows=$(extract_review_rows "$pages" "$allowed")
+            if [ -n "$rows" ]; then
+              match_review_rows "$head" <<< "$rows"
+            else
+              row_count=0; match_count=0; matched=no; last_crit=; last_needs=; last_sha=
+            fi
+          }
           # --- END REVIEW PARSER ---
 
-          rows=$(extract_review_rows "$pages" "$allowed")
-          if [ -n "$rows" ]; then
-            match_review_rows "$head" <<< "$rows"
-          else
-            row_count=0; match_count=0; matched=no; last_crit=; last_needs=; last_sha=
-          fi
+          evaluate_reviews "$head" "$pages" "$allowed"
           echo "trusted review comments carrying the marker: $row_count"
 
           if [ "$matched" = yes ] && [ "$last_crit" = 0 ] && [ "$last_needs" = 0 ]; then

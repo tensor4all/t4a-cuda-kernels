@@ -27,7 +27,7 @@ fi
 # shellcheck disable=SC1090
 source <(printf '%s\n' "$parser_src")
 
-if ! declare -F extract_review_rows >/dev/null || ! declare -F match_review_rows >/dev/null; then
+if ! declare -F extract_review_rows >/dev/null || ! declare -F match_review_rows >/dev/null || ! declare -F evaluate_reviews >/dev/null; then
   echo "FAIL: extracted parser did not define extract_review_rows and match_review_rows" >&2
   exit 1
 fi
@@ -46,14 +46,7 @@ assert_eq() {
 }
 
 run_json_case() {
-  local head="$1" allowed="$2" pages="$3"
-  local rows
-  rows=$(extract_review_rows "$pages" "$allowed")
-  if [ -n "$rows" ]; then
-    match_review_rows "$head" <<< "$rows"
-  else
-    row_count=0; match_count=0; matched=no; last_crit=; last_needs=; last_sha=
-  fi
+  evaluate_reviews "$1" "$3" "$2"
 }
 
 head_sha="0fb16594d19a0f1ffb22cb077128635d562fb28b"
@@ -122,6 +115,14 @@ assert_eq "json-four/matched"     "yes"       "$matched"
 assert_eq "json-four/last_sha"    "$head_sha" "$last_sha"
 assert_eq "json-four/last_crit"   "0"         "$last_crit"
 assert_eq "json-four/last_needs"  "0"         "$last_needs"
+
+# The separator the real extract_review_rows emits must be byte 0x1f (octal 037),
+# so a broken join() fails here instead of silently yielding match_count=0.
+raw_rows=$(extract_review_rows "$pages_four" "$allowed")
+first_row=$(printf '%s\n' "$raw_rows" | head -n 1)
+assert_eq "sep/first-row" "${head_sha}${us}0${us}0" "$first_row"
+assert_eq "sep/count" "2" "$(printf '%s' "$first_row" | tr -cd "$us" | wc -c | tr -d ' ')"
+assert_eq "sep/od" "037 037" "$(printf '%s' "$first_row" | od -An -c | grep -o '037' | tr '\n' ' ' | sed 's/ $//')"
 
 # ---------------------------------------------------------------------------
 # 3. Line-anchored marker rejects mid-line quotes and blockquotes.

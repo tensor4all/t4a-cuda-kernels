@@ -227,110 +227,66 @@ pub fn download<T: Copy>(session: &Session, buf: &Buf, count: usize) -> Vec<T> {
     from_bytes(&read_prefix(session, buf, count * std::mem::size_of::<T>()))
 }
 
-/// Size of a [`Slot`] in bytes: `gpu_gather_scatter` panicked at
-/// `Slot::gather_plan` (824 > 384) on the A100 run 10274; 1024 leaves headroom
-/// over `CGatherPlan` (824 B) for future ABI revisions (`CScatterPlan` is
-/// 624 B, `CLayout` is 416 B, `CAxisValues` is 208 B in ABI revision 17).
-const SLOT_BYTES: usize = 1024;
-
-/// A 16-byte-aligned, 1024-byte launch-argument slot. The driver copies
+/// Bytes of the inline launch-argument buffer in a [`Slot`]. The driver copies
 /// `size_of::<T>()` bytes for argument `i` from the pointer handed to
-/// `cuLaunchKernel`, so every ABI-17 by-value argument (driven by the 824-byte
-/// `CGatherPlan`, plus 624-byte `CScatterPlan`, 416-byte `CLayout`, and
-/// 208-byte `CAxisValues`) fits here with headroom for future revisions.
-#[repr(C, align(16))]
-pub struct Slot([u8; SLOT_BYTES]);
+/// `cuLaunchKernel`, and 384 covers every by-value ABI-17 argument except the
+/// three that outgrew it (`CLayout` 416 B, `CScatterPlan` 624 B,
+/// `CGatherPlan` 824 B); those get their own storage instead of widening every
+/// slot (see [`Slot::store`]).
+const SLOT_BYTES: usize = 384;
 
-const _: () = {
-    assert!(
-        std::mem::size_of::<Slot>() == SLOT_BYTES,
-        "Slot size must equal SLOT_BYTES (1024 B)"
-    );
-    assert!(
-        std::mem::align_of::<Slot>() == 16,
-        "Slot alignment must remain 16 B"
-    );
-    assert!(
-        std::mem::size_of::<CGatherPlan>() <= SLOT_BYTES,
-        "CGatherPlan (824 B in ABI 17) exceeds SLOT_BYTES"
-    );
-    assert!(
-        std::mem::align_of::<CGatherPlan>() <= 16,
-        "CGatherPlan alignment exceeds Slot alignment (16 B)"
-    );
-    assert!(
-        std::mem::size_of::<CScatterPlan>() <= SLOT_BYTES,
-        "CScatterPlan (624 B in ABI 17) exceeds SLOT_BYTES"
-    );
-    assert!(
-        std::mem::align_of::<CScatterPlan>() <= 16,
-        "CScatterPlan alignment exceeds Slot alignment (16 B)"
-    );
-    assert!(
-        std::mem::size_of::<CLayout>() <= SLOT_BYTES,
-        "CLayout (416 B in ABI 17) exceeds SLOT_BYTES"
-    );
-    assert!(
-        std::mem::align_of::<CLayout>() <= 16,
-        "CLayout alignment exceeds Slot alignment (16 B)"
-    );
-    assert!(
-        std::mem::size_of::<CAxisValues>() <= SLOT_BYTES,
-        "CAxisValues (208 B in ABI 17) exceeds SLOT_BYTES"
-    );
-    assert!(
-        std::mem::align_of::<CAxisValues>() <= 16,
-        "CAxisValues alignment exceeds Slot alignment (16 B)"
-    );
-    assert!(
-        std::mem::size_of::<CTransposeConfig>() <= SLOT_BYTES,
-        "CTransposeConfig (16 B in ABI 17) exceeds SLOT_BYTES"
-    );
-    assert!(
-        std::mem::align_of::<CTransposeConfig>() <= 16,
-        "CTransposeConfig alignment exceeds Slot alignment (16 B)"
-    );
-    assert!(
-        std::mem::size_of::<CLayoutAny>() <= SLOT_BYTES,
-        "CLayoutAny (32 B in ABI 17) exceeds SLOT_BYTES"
-    );
-    assert!(
-        std::mem::align_of::<CLayoutAny>() <= 16,
-        "CLayoutAny alignment exceeds Slot alignment (16 B)"
-    );
-    assert!(
-        std::mem::size_of::<CAxisValuesAny>() <= SLOT_BYTES,
-        "CAxisValuesAny (16 B in ABI 17) exceeds SLOT_BYTES"
-    );
-    assert!(
-        std::mem::align_of::<CAxisValuesAny>() <= 16,
-        "CAxisValuesAny alignment exceeds Slot alignment (16 B)"
-    );
-    assert!(
-        std::mem::size_of::<CGatherPlanAny>() <= SLOT_BYTES,
-        "CGatherPlanAny (56 B in ABI 17) exceeds SLOT_BYTES"
-    );
-    assert!(
-        std::mem::align_of::<CGatherPlanAny>() <= 16,
-        "CGatherPlanAny alignment exceeds Slot alignment (16 B)"
-    );
-    assert!(
-        std::mem::size_of::<CScatterPlanAny>() <= SLOT_BYTES,
-        "CScatterPlanAny (48 B in ABI 17) exceeds SLOT_BYTES"
-    );
-    assert!(
-        std::mem::align_of::<CScatterPlanAny>() <= 16,
-        "CScatterPlanAny alignment exceeds Slot alignment (16 B)"
-    );
-};
+/// One 16-byte chunk of per-argument storage, so a heap buffer keeps the
+/// alignment the inline slab has.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct Chunk([u8; 16]);
+
+/// A 16-byte-aligned launch-argument slot. By-value arguments that fit the
+/// 384-byte inline buffer live in it; a larger one (ABI 17's `CLayout`,
+/// `CScatterPlan` and `CGatherPlan`) gets `size_of::<T>()` bytes allocated for
+/// that argument alone.
+#[repr(C, align(16))]
+pub struct Slot {
+    inline: [u8; SLOT_BYTES],
+    large: Option<Vec<Chunk>>,
+}
+
+// The per-argument buffer only exists for the arguments that outgrew the inline
+// slab; `CGatherPlan` is the one that brought it here (824 B at ABI 17).
+const _: () = assert!(
+    std::mem::size_of::<CGatherPlan>() > SLOT_BYTES,
+    "CGatherPlan now fits the inline slab: Slot::store's per-argument buffer is unused"
+);
 
 impl Slot {
     fn store<T: Copy>(value: &T) -> Slot {
-        assert!(std::mem::size_of::<T>() <= SLOT_BYTES);
         assert!(std::mem::align_of::<T>() <= 16);
-        let mut slot = Slot([0u8; SLOT_BYTES]);
-        slot.0[..std::mem::size_of::<T>()].copy_from_slice(as_bytes(std::slice::from_ref(value)));
-        slot
+        let bytes = as_bytes(std::slice::from_ref(value));
+        if bytes.len() <= SLOT_BYTES {
+            let mut slot = Slot {
+                inline: [0u8; SLOT_BYTES],
+                large: None,
+            };
+            slot.inline[..bytes.len()].copy_from_slice(bytes);
+            return slot;
+        }
+        let mut chunks = vec![Chunk([0u8; 16]); bytes.len().div_ceil(16)];
+        for (index, byte) in bytes.iter().enumerate() {
+            chunks[index / 16].0[index % 16] = *byte;
+        }
+        Slot {
+            inline: [0u8; SLOT_BYTES],
+            large: Some(chunks),
+        }
+    }
+
+    /// Argument bytes for `cuLaunchKernel`'s `kernelParams`: the inline buffer,
+    /// or this argument's own buffer when it did not fit.
+    fn as_mut_ptr(&mut self) -> *mut c_void {
+        match &mut self.large {
+            Some(chunks) => chunks.as_mut_ptr().cast::<u8>().cast::<c_void>(),
+            None => self.inline.as_mut_ptr().cast::<c_void>(),
+        }
     }
 
     pub fn i32(value: i32) -> Slot {
@@ -404,10 +360,7 @@ pub fn launch_async(
     if plan.is_empty() {
         return;
     }
-    let mut params: Vec<*mut c_void> = slots
-        .iter_mut()
-        .map(|slot| slot.0.as_mut_ptr().cast::<c_void>())
-        .collect();
+    let mut params: Vec<*mut c_void> = slots.iter_mut().map(|slot| slot.as_mut_ptr()).collect();
     let grid = (plan.grid[0], plan.grid[1], plan.grid[2]);
     let block = (plan.block[0], plan.block[1], plan.block[2]);
     unsafe {

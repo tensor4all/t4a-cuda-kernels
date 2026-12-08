@@ -33,11 +33,8 @@
 #endif
 
 // Bit-identical random numbers need IEEE arithmetic (the step-4 transforms
-// in particular). Fast math would change them. NVRTC 12.6 reaches this guard with
-// only `--fmad=false` (A100 run on #48), so it appears to predefine
-// `__USE_FAST_MATH__` as 0 when fast math is off: test the value, not only
-// whether the macro is defined.
-#if defined(__USE_FAST_MATH__) && (__USE_FAST_MATH__ + 0)
+// in particular). Fast math would change them.
+#if defined(__USE_FAST_MATH__)
 #error "t4a/cbrng.cuh: bit-identical random numbers need IEEE arithmetic; do not compile with fast math"
 #endif
 

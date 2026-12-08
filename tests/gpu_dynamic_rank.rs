@@ -38,6 +38,31 @@ fn compact_strides(extents: &[i64]) -> Vec<i64> {
     strides
 }
 
+/// LU pivots for the `t4a_cuda_lu_*` kernels. The ABI contract
+/// (`docs/abi/c-kernel-abi.md`, "Pivot values must lie in `[1, rows]`") is LAPACK's
+/// one-based `int32`, and the kernels subtract 1 without clamping, so a zero-based
+/// value of 0 would read index -1 (issue #56). Every fixture goes through here, and
+/// the range is asserted before anything is uploaded.
+fn one_based_pivots(count: i64, rows: i64) -> Vec<i32> {
+    let pivots: Vec<i32> = (0..count).map(|index| (index % rows + 1) as i32).collect();
+    assert!(
+        pivots.iter().all(|&p| (1..=rows as i32).contains(&p)),
+        "LU pivots must be one-based and in 1..={rows}: {pivots:?}"
+    );
+    pivots
+}
+
+/// Host-only guard for the fixture contract above; needs no device.
+#[test]
+fn lu_pivot_fixture_is_one_based() {
+    for (count, rows) in [(0, 4), (1, 1), (4, 4), (6, 4), (9, 4), (7, 3)] {
+        let pivots = one_based_pivots(count, rows);
+        assert_eq!(pivots.len() as i64, count);
+        assert!(pivots.iter().all(|&p| p >= 1 && p as i64 <= rows));
+    }
+    assert_eq!(one_based_pivots(5, 4), vec![1, 2, 3, 4, 1]);
+}
+
 /// A layout of `extents` with the axis order permuted, so the map is injective:
 /// `order` lists the axes from fastest to slowest and each axis takes the stride
 /// that the axes before it imply.
@@ -1723,7 +1748,7 @@ fn linalg_aux_twins_agree() {
         let batches: i64 = extents[2..].iter().product::<i64>().max(1);
         let k = 2i64;
         let geom = geometry(&session, &layout);
-        let pivots: Vec<i32> = (0..(k * batches)).map(|index| (index % 4) as i32).collect();
+        let pivots = one_based_pivots(k * batches, extents[0]);
         let pivots_buf = upload(&session, &pivots);
         let input = f64_source(&session, count);
         let fast_dst = target(&session, count);
@@ -1802,9 +1827,7 @@ fn linalg_aux_twins_agree() {
         let l_geom = geometry(&session, &l_layout);
         let u_geom = geometry(&session, &u_layout);
         let work = f64_source(&session, work_count);
-        let pivots: Vec<i32> = (0..(k * batches))
-            .map(|index| (index % rows) as i32)
-            .collect();
+        let pivots = one_based_pivots(k * batches, rows);
         let pivots_buf = upload(&session, &pivots);
         let fast_p = target(&session, p_count);
         let fast_l = target(&session, l_count);

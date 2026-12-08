@@ -34,7 +34,13 @@
 
 // Bit-identical random numbers need IEEE arithmetic (the step-4 transforms
 // in particular). Fast math would change them.
-#if defined(__USE_FAST_MATH__)
+//
+// The guard trusts `__USE_FAST_MATH__` and reads its VALUE, not its presence.
+// nvcc defines it (as 1) only under --use_fast_math. NVRTC defines it always:
+// 1 under --use_fast_math and 0 without, so `#if defined(__USE_FAST_MATH__)`
+// misfires on every NVRTC compile (t4a-cuda-kernels#49, #53). `+ 0` keeps the
+// test well-formed if a toolchain defines the macro with an empty value.
+#if defined(__USE_FAST_MATH__) && (__USE_FAST_MATH__ + 0)
 #error "t4a/cbrng.cuh: bit-identical random numbers need IEEE arithmetic; do not compile with fast math"
 #endif
 

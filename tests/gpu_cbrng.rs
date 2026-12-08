@@ -826,6 +826,36 @@ fn the_header_compiles_under_nvrtc() {
     }
 }
 
+/// The header's fast-math guard still fires: `--use_fast_math` (which makes
+/// NVRTC define `__USE_FAST_MATH__` as 1) must fail to compile, with the
+/// guard's message and not some other error.
+#[test]
+fn the_header_rejects_fast_math_under_nvrtc() {
+    use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
+    let kernels =
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SOURCE))
+            .expect("tests/cuda/cbrng_kernels.cu");
+    let source = kernels.replace(
+        "#include <t4a/cbrng.cuh>",
+        t4a_cuda_kernels::source::CBRNG_HEADER,
+    );
+    for arch in ["compute_70", "compute_80"] {
+        let options = CompileOptions {
+            arch: Some(arch),
+            // cudarc's `use_fast_math` field emits `--fmad=true`, not
+            // `--use_fast_math`, so pass the real flag through `options`.
+            options: vec!["--use_fast_math".to_string()],
+            ..Default::default()
+        };
+        let error = compile_ptx_with_opts(source.clone(), options)
+            .expect_err(&format!("{arch}: --use_fast_math must be rejected"));
+        assert!(
+            error.to_string().contains("need IEEE arithmetic"),
+            "{arch}: rejected for another reason: {error}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Strided keys: key j of a column-major I32[n, 2] split.
 // ---------------------------------------------------------------------------

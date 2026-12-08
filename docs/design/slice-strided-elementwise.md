@@ -42,9 +42,18 @@ directed test feeds contraction-sensitive complex products to both entries. (A f
 contraction with explicit `fma` intrinsics; review showed it would split the flat entry from the fused emitter's
 `t4a_cuda_mul` under `--fmad=false`, and the mismatch it chased was NaN-only, so it was dropped.) The tiled entry of
 revision 16 then showed a non-NaN one-ulp difference (t4a-cuda-kernels#55): the compiler had fused `lhs.im * rhs.re` into
-the imaginary part in the strided body and `lhs.re * rhs.im` in the tiled one. The complex `MUL` of the flat, strided
-and tiled entries is now `t4a_cuda_mul_unfused` (`abi.cuh`), with no FMA at all: `_rn` products and sums, which no
+the imaginary part in the strided body and `lhs.re * rhs.im` in the tiled one. The `MUL` of the flat, strided and
+tiled entries is now `t4a_cuda_mul_unfused` (`abi.cuh`), with no FMA at all: `_rn` products and sums, which no
 compiler pass contracts, so it is also the `--fmad=false` result and does not split from the fused emitter there.
+
+The real dtypes were pinned by the review of t4a-cuda-kernels#60: for F32/F64 the same function returned the
+contractible `lhs * rhs` (`mul.f32`, no `.rn`), so an F32/F64 `MUL` was still "as `--fmad` decides" and the bit-identity
+promise above overclaimed for them. It is now `__fmul_rn` for float and `__dmul_rn` for double, i.e. the host's single
+product (`FLT_MAX * 2.0` is `+inf`, not the `FLT_MAX` a fused `FLT_MAX * 2.0 + (-FLT_MAX)` would give); integer `MUL`
+stays `t4a_cuda_mul`, an exact wrapping multiply. `tests/gpu_elementwise_mul_bits.rs` compares all five entries with
+the host product bit for bit for F32 and F64. Every entry that is not one of these five (`t4a_cuda_mul`'s other
+callers, the fused emitter, the reductions, the linear-algebra kernels, the `combined_strided` coefficient blend)
+keeps the contractible `t4a_cuda_mul`.
 
 ## Validation
 

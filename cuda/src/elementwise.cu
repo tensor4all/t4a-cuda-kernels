@@ -189,7 +189,7 @@ __device__ __forceinline__ F binary_float_value(int op, F l, F r) {
       result = t4a_cuda_fmod(l, r);
       break;
     case T4A_CUDA_BINARY_MUL:
-      result = l * r;
+      result = t4a_cuda_mul_unfused<F>(l, r);
       break;
     case T4A_CUDA_BINARY_DIV:
       result = l / r;
@@ -832,7 +832,7 @@ __device__ __forceinline__ F strided_binary_float(int op, F l, F r) {
     case T4A_CUDA_STRIDED_BINARY_SUB:
       return t4a_cuda_sub<F>(l, r);
     case T4A_CUDA_STRIDED_BINARY_MUL:
-      return t4a_cuda_mul<F>(l, r);
+      return t4a_cuda_mul_unfused<F>(l, r);
     case T4A_CUDA_STRIDED_BINARY_DIV:
       return t4a_cuda_div<F>(l, r);
     case T4A_CUDA_STRIDED_BINARY_MAX:

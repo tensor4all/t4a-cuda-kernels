@@ -703,7 +703,7 @@ __device__ __forceinline__ t4a_cuda_c64 t4a_cuda_mul<t4a_cuda_c64>(t4a_cuda_c64 
 }
 
 // The elementwise MUL of the flat (t4a_cuda_mul, t4a_cuda_binary), strided and
-// tiled entries, with every rounding of the complex form pinned: four products
+// tiled entries, with every rounding pinned. For the complex form: four products
 // and two sums, each rounded to nearest on its own. The `_rn` intrinsics are
 // never contracted into an FMA, by NVVM or by ptxas, whatever `--fmad` says.
 //
@@ -715,12 +715,31 @@ __device__ __forceinline__ t4a_cuda_c64 t4a_cuda_mul<t4a_cuda_c64>(t4a_cuda_c64 
 // each other must not depend on that choice, so they all call this. The pinned
 // result is also the `--fmad=false` result and the ordinary host product.
 //
-// A real or integer MUL is one operation with nothing to contract, so the
-// generic form is t4a_cuda_mul. Reductions, the fused emitter and the linear
-// algebra kernels keep t4a_cuda_mul (and their bits) unchanged.
+// A real MUL is one product, but an *unpinned* one: `lhs * rhs` becomes `mul.f32`
+// and stays free to be contracted into whatever consumer the body is inlined into,
+// so its rounding is not the host's for every body. `__fmul_rn` / `__dmul_rn` carry
+// their intrinsic flag and are never fused, so the elementwise F32 and F64 MUL is
+// the host product whatever `--fmad` says. (tests/gpu_fusion.rs records the
+// contractible side of the same operands: `FLT_MAX * 2.0 + (-FLT_MAX)` is `FLT_MAX`
+// through the fused emitter and `+inf` through the elementwise entries.)
+//
+// An integer MUL is an exact wrapping multiply with nothing to contract, so the
+// generic form is t4a_cuda_mul. Reductions, the fused emitter, the coefficient
+// blend of the combined entries and the linear algebra kernels keep
+// t4a_cuda_mul (and their bits) unchanged.
 template <typename T>
 __device__ __forceinline__ T t4a_cuda_mul_unfused(T lhs, T rhs) {
   return t4a_cuda_mul<T>(lhs, rhs);
+}
+
+template <>
+__device__ __forceinline__ float t4a_cuda_mul_unfused<float>(float lhs, float rhs) {
+  return __fmul_rn(lhs, rhs);
+}
+
+template <>
+__device__ __forceinline__ double t4a_cuda_mul_unfused<double>(double lhs, double rhs) {
+  return __dmul_rn(lhs, rhs);
 }
 
 template <>

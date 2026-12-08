@@ -159,6 +159,11 @@ path = "tests/gpu_strided_elementwise.rs"
 required-features = ["gpu-tests"]
 
 [[test]]
+name = "gpu_elementwise_mul_bits"
+path = "tests/gpu_elementwise_mul_bits.rs"
+required-features = ["gpu-tests"]
+
+[[test]]
 name = "gpu_tril_dus"
 path = "tests/gpu_tril_dus.rs"
 required-features = ["gpu-tests"]

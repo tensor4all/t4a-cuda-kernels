@@ -52,8 +52,11 @@ Each element is computed by the same device value function the strided entry cal
 `unary_complex`, `t4a_cuda_abs_complex`, `strided_binary_float/int/complex`), from the same operand values; staging
 is a bit copy. So the output and the checked tags' sticky status word are bit-identical to the strided entry (and so
 to the flat entries), with the revision 15 exception for a NaN result's sign and payload. Sharing the source is not
-enough on its own where the compiler may contract: the complex `MUL` is `t4a_cuda_mul_unfused`, whose roundings are
+enough on its own where the compiler may contract: the `MUL` is `t4a_cuda_mul_unfused`, whose roundings are
 pinned, because the plain form was contracted differently in this body and in the strided one (t4a-cuda-kernels#55).
+For C32/C64 that means four `_rn` products and two `_rn` sums; for F32/F64 (`__fmul_rn`/`__dmul_rn`, added by the
+review of t4a-cuda-kernels#60) it is the host's single product; an integer `MUL` wraps exactly and has nothing to
+contract.
 
 ## Validation
 

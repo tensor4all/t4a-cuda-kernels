@@ -826,12 +826,13 @@ fn the_header_compiles_under_nvrtc() {
     }
 }
 
-/// The header's fast-math guard still fires: `--use_fast_math` (which makes
-/// NVRTC define `__USE_FAST_MATH__` as 1) must fail to compile, with the
-/// guard's message and not some other error.
+/// The header's fast-math guard still fires, and it is the guard that fails the
+/// compile: the same source and options must compile without `--use_fast_math`
+/// (the positive control, which also proves the flag is passed through) and
+/// must fail on the guard's `#error` with it, not on a rejected flag.
 #[test]
 fn the_header_rejects_fast_math_under_nvrtc() {
-    use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
+    use cudarc::nvrtc::{compile_ptx_with_opts, CompileError, CompileOptions};
     let kernels =
         std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SOURCE))
             .expect("tests/cuda/cbrng_kernels.cu");
@@ -840,19 +841,48 @@ fn the_header_rejects_fast_math_under_nvrtc() {
         t4a_cuda_kernels::source::CBRNG_HEADER,
     );
     for arch in ["compute_70", "compute_80"] {
-        let options = CompileOptions {
+        let ieee = CompileOptions {
             arch: Some(arch),
+            fmad: Some(false),
+            ..Default::default()
+        };
+        // Positive control: the same source and options, without the flag, must
+        // compile. A silently dropped option then fails here instead of quietly
+        // turning the rejection below into a pass for the wrong reason.
+        compile_ptx_with_opts(source.clone(), ieee.clone()).unwrap_or_else(|error| {
+            panic!("{arch}: control compile without --use_fast_math failed: {error}")
+        });
+
+        let fast_math = CompileOptions {
             // cudarc's `use_fast_math` field emits `--fmad=true`, not
             // `--use_fast_math`, so pass the real flag through `options`.
             options: vec!["--use_fast_math".to_string()],
-            ..Default::default()
+            ..ieee
         };
-        let error = compile_ptx_with_opts(source.clone(), options)
+        let error = compile_ptx_with_opts(source.clone(), fast_math)
             .expect_err(&format!("{arch}: --use_fast_math must be rejected"));
+        let CompileError::CompileError { options, log, .. } = &error else {
+            panic!("{arch}: failed before NVRTC compiled the source: {error}");
+        };
         assert!(
-            error.to_string().contains("need IEEE arithmetic"),
-            "{arch}: rejected for another reason: {error}"
+            options.iter().any(|option| option == "--use_fast_math"),
+            "{arch}: the flag never reached NVRTC: {options:?}"
         );
+        let log = log.to_string_lossy();
+        // The failure must be the header's #error at its own line, not a flag
+        // NVRTC rejected (which would make the old presence-only test pass).
+        assert!(
+            log.contains("#error")
+                && log.contains("t4a/cbrng.cuh")
+                && log.contains("need IEEE arithmetic"),
+            "{arch}: not the guard's #error: {log}"
+        );
+        for flag_error in ["use_fast_math", "invalid option", "unknown option"] {
+            assert!(
+                !log.to_lowercase().contains(flag_error),
+                "{arch}: --use_fast_math was rejected as an option, so the guard was not exercised: {log}"
+            );
+        }
     }
 }
 

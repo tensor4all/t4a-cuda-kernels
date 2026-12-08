@@ -5,9 +5,11 @@
 //! Both GPU test binaries include this module and use different subsets.
 #![allow(dead_code)]
 
+mod lookup;
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::ffi::{c_void, CStr, CString};
+use std::ffi::{c_void, CString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -84,11 +86,10 @@ pub struct Session {
 
 /// The names of every function a loaded module defines (CUDA 12.4+ driver API).
 ///
-/// `Session::function` resolves a name against these sets and then calls
-/// `cuModuleGetFunction` only on the module that defines it. Probing every module
-/// in turn instead made each miss a `CUDA_ERROR_NOT_FOUND` API error, which
-/// `compute-sanitizer` counts in its error summary (t4a-cuda-kernels#55: all 255
-/// memcheck errors of `gpu_strided_elementwise` were such misses).
+/// `Session::function` resolves a name against these sets (`lookup::resolve`) and
+/// then calls `cuModuleGetFunction` only on the module that defines it, so a
+/// multi-module session raises no `CUDA_ERROR_NOT_FOUND` (t4a-cuda-kernels#55; see
+/// `lookup.rs`).
 fn module_symbols(module: sys::CUmodule) -> HashSet<String> {
     let mut count = 0u32;
     unsafe { sys::cuModuleGetFunctionCount(&mut count, module) }
@@ -105,10 +106,9 @@ fn module_symbols(module: sys::CUmodule) -> HashSet<String> {
             unsafe { sys::cuFuncGetName(&mut name, function) }
                 .result()
                 .expect("cuFuncGetName");
-            // SAFETY: the driver returns a NUL-terminated name owned by the module.
-            unsafe { CStr::from_ptr(name) }
-                .to_string_lossy()
-                .into_owned()
+            // SAFETY: on success the driver wrote a NUL-terminated name owned by
+            // the loaded module, which outlives this call.
+            unsafe { lookup::driver_name(name) }
         })
         .collect()
 }
@@ -148,9 +148,7 @@ impl Session {
     }
 
     pub fn function(&self, name: &str) -> sys::CUfunction {
-        let Some(index) = self.symbols.iter().position(|names| names.contains(name)) else {
-            panic!("cuModuleGetFunction: {name} not found in the loaded modules");
-        };
+        let index = lookup::resolve(&self.symbols, name);
         let symbol = CString::new(name).unwrap();
         unsafe { drv::module::get_function(self.modules[index], symbol) }
             .expect("cuModuleGetFunction")

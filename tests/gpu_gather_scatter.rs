@@ -9,7 +9,7 @@ use gpu::{
 };
 use t4a_cuda_kernels::{
     plan_copy_exact, plan_gather, plan_scatter_add, window_dims, CGatherPlan, CLayout,
-    CScatterPlan, DType, GatherPlan, Layout, ScatterPlan,
+    CScatterPlan, DType, GatherPlan, Layout, RankVariant, ScatterPlan,
 };
 
 const SENTINEL: u8 = 0xCD;
@@ -1286,4 +1286,159 @@ fn gather_moves_bool_data() {
         3,
     );
     assert_eq!(read_bytes(&session, &out), vec![0, 1, 1]);
+}
+
+/// Rank-`rank` operand: extent 3 on axis 0, 2 on axes 8 and `rank - 1`, 1 elsewhere.
+fn high_rank_extents(rank: usize) -> Vec<i64> {
+    let mut extents = vec![1i64; rank];
+    extents[0] = 3;
+    extents[8] = 2;
+    extents[rank - 1] = 2;
+    extents
+}
+
+/// Fast-symbol gather at ranks above 8: axis 0 is collapsed, so the window has
+/// `rank - 1` (>= 9) dims and `b[8..rank-1]` and the window `pos` loop run.
+fn check_fast_gather(rank: usize) {
+    let session = Session::new("gather_scatter");
+    let extents = high_rank_extents(rank);
+    let values: Vec<f64> = (0..12).map(|index| index as f64 * 3.0 - 7.0).collect();
+    let operand_layout = Layout::compact(&extents).unwrap();
+    let operand = upload(&session, &values);
+    let indices_extents = [2i64, 1];
+    let indices_values: Vec<i64> = vec![2, 0];
+    let indices_layout = Layout::compact(&indices_extents).unwrap();
+    let indices = upload(&session, &indices_values);
+    let plan = GatherPlan {
+        window_dims: window_dims(rank as u32, &[0]),
+        offset_dims: (1..rank as u32).collect(),
+        start_index_map: vec![0],
+        slice_sizes: std::iter::once(1)
+            .chain(extents[1..].iter().copied())
+            .collect(),
+        index_vector_dim: 1,
+    };
+    assert!(plan.window_dims.len() >= 9);
+    let mut out_extents = vec![2i64];
+    out_extents.extend_from_slice(&extents[1..]);
+    let out_layout = Layout::compact(&out_extents).unwrap();
+    let (launch_plan, _) = plan_gather(
+        DType::F64,
+        DType::I64,
+        &out_layout,
+        8,
+        &operand_layout,
+        12,
+        &indices_layout,
+        2,
+        &plan,
+    )
+    .unwrap();
+    assert_eq!(launch_plan.variant, RankVariant::Fast, "rank {rank}");
+    let out = run_gather(
+        &session,
+        DType::F64,
+        DType::I64,
+        &operand,
+        &indices,
+        &out_layout,
+        &operand_layout,
+        12,
+        &indices_layout,
+        2,
+        &plan,
+        8,
+        8,
+    );
+    let expected = gather_reference(
+        &extents,
+        &values,
+        &indices_extents,
+        &indices_values,
+        &plan,
+        &out_extents,
+    );
+    assert_eq!(download::<f64>(&session, &out, 8), expected, "rank {rank}");
+}
+
+/// Fast-symbol scatter-add at ranks above 8: scatter dims {0, 8, rank-1} and a
+/// window over axes 1..rank (>= 9 dims); two batches collide on one cell.
+fn check_fast_scatter(rank: usize) {
+    let session = Session::new("gather_scatter");
+    let extents = high_rank_extents(rank);
+    let operand_values: Vec<f64> = (0..12).map(|index| index as f64).collect();
+    let out_layout = Layout::compact(&extents).unwrap();
+    let indices_extents = [2i64, 3];
+    // Batch-fastest layout: component 0 of both batches, then 1, then 2.
+    let indices_values: Vec<i64> = vec![2, 2, 1, 1, 0, 7];
+    let indices_layout = Layout::compact(&indices_extents).unwrap();
+    let mut updates_extents = vec![2i64];
+    updates_extents.extend(std::iter::repeat(1).take(rank - 2));
+    updates_extents.push(2);
+    let updates_layout = Layout::compact(&updates_extents).unwrap();
+    let updates_values: Vec<f64> = vec![10.0, 20.0, 40.0, 80.0];
+    let plan = ScatterPlan {
+        window_dims: (1..rank as u32).collect(),
+        update_window_dims: (1..rank as u32).collect(),
+        scatter_dims: vec![0, 8, rank as u32 - 1],
+        index_vector_dim: 1,
+    };
+    assert!(plan.window_dims.len() >= 9);
+    let launch_plan = plan_scatter_add(
+        DType::F64,
+        DType::I64,
+        &out_layout,
+        12,
+        &indices_layout,
+        6,
+        &updates_layout,
+        4,
+        &plan,
+    )
+    .unwrap();
+    assert_eq!(launch_plan.variant, RankVariant::Fast, "rank {rank}");
+    let out = upload(&session, &operand_values);
+    let indices = upload(&session, &indices_values);
+    let updates = upload(&session, &updates_values);
+    run_scatter(
+        &session,
+        DType::F64,
+        DType::I64,
+        &out,
+        &indices,
+        &updates,
+        &out_layout,
+        &indices_layout,
+        &updates_layout,
+        12,
+        6,
+        4,
+        &plan,
+    );
+    let expected = scatter_reference(
+        &extents,
+        &operand_values,
+        &indices_extents,
+        &indices_values,
+        &updates_extents,
+        &updates_values,
+        &plan,
+    );
+    assert_ne!(
+        expected, operand_values,
+        "the fixture must change the operand"
+    );
+    assert_eq!(download::<f64>(&session, &out, 12), expected, "rank {rank}");
+}
+
+#[test]
+fn fast_gather_at_rank_17_and_25_matches_the_reference() {
+    check_fast_gather(17);
+    check_fast_gather(25);
+}
+
+#[test]
+fn fast_scatter_add_at_rank_17_and_25_matches_the_reference() {
+    check_fast_scatter(17);
+    check_fast_scatter(25);
 }

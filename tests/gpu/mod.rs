@@ -6,8 +6,8 @@
 #![allow(dead_code)]
 
 use std::cell::Cell;
-use std::collections::HashMap;
-use std::ffi::{c_void, CString};
+use std::collections::{HashMap, HashSet};
+use std::ffi::{c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -77,7 +77,40 @@ fn cubin(source: &str) -> PathBuf {
 pub struct Session {
     device: sys::CUdevice,
     modules: Vec<sys::CUmodule>,
+    /// The kernel names each module defines, index-aligned with `modules`.
+    symbols: Vec<HashSet<String>>,
     stream: sys::CUstream,
+}
+
+/// The names of every function a loaded module defines (CUDA 12.4+ driver API).
+///
+/// `Session::function` resolves a name against these sets and then calls
+/// `cuModuleGetFunction` only on the module that defines it. Probing every module
+/// in turn instead made each miss a `CUDA_ERROR_NOT_FOUND` API error, which
+/// `compute-sanitizer` counts in its error summary (t4a-cuda-kernels#55: all 255
+/// memcheck errors of `gpu_strided_elementwise` were such misses).
+fn module_symbols(module: sys::CUmodule) -> HashSet<String> {
+    let mut count = 0u32;
+    unsafe { sys::cuModuleGetFunctionCount(&mut count, module) }
+        .result()
+        .expect("cuModuleGetFunctionCount");
+    let mut functions: Vec<sys::CUfunction> = vec![std::ptr::null_mut(); count as usize];
+    unsafe { sys::cuModuleEnumerateFunctions(functions.as_mut_ptr(), count, module) }
+        .result()
+        .expect("cuModuleEnumerateFunctions");
+    functions
+        .into_iter()
+        .map(|function| {
+            let mut name = std::ptr::null();
+            unsafe { sys::cuFuncGetName(&mut name, function) }
+                .result()
+                .expect("cuFuncGetName");
+            // SAFETY: the driver returns a NUL-terminated name owned by the module.
+            unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
 }
 
 impl Session {
@@ -95,28 +128,32 @@ impl Session {
         unsafe { drv::ctx::set_current(context) }.expect("cuCtxSetCurrent");
         let stream =
             drv::stream::create(drv::stream::StreamKind::NonBlocking).expect("cuStreamCreate");
-        let modules = sources
+        let modules: Vec<sys::CUmodule> = sources
             .iter()
             .map(|source| {
                 let image = std::fs::read(cubin(source)).expect("cubin");
                 unsafe { drv::module::load_data(image.as_ptr().cast()) }.expect("cuModuleLoadData")
             })
             .collect();
+        let symbols = modules
+            .iter()
+            .map(|&module| module_symbols(module))
+            .collect();
         Session {
             device,
             modules,
+            symbols,
             stream,
         }
     }
 
     pub fn function(&self, name: &str) -> sys::CUfunction {
+        let Some(index) = self.symbols.iter().position(|names| names.contains(name)) else {
+            panic!("cuModuleGetFunction: {name} not found in the loaded modules");
+        };
         let symbol = CString::new(name).unwrap();
-        for module in &self.modules {
-            if let Ok(function) = unsafe { drv::module::get_function(*module, symbol.clone()) } {
-                return function;
-            }
-        }
-        panic!("cuModuleGetFunction: {name} not found in the loaded modules");
+        unsafe { drv::module::get_function(self.modules[index], symbol) }
+            .expect("cuModuleGetFunction")
     }
 
     pub fn stream(&self) -> sys::CUstream {

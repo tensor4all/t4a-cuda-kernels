@@ -1417,10 +1417,10 @@ fn complex_division_extremes_match_the_flat_entry() {
 #[test]
 fn complex_multiply_contraction_agrees_between_flat_and_strided() {
     // Operands for which a fused and an unfused `a*b - c*d` round differently: if the
-    // compiler contracted the two bodies differently, the real parts would differ.
+    // compiler contracted the two bodies differently, the results would differ.
     let session = Session::with_modules(&["elementwise", "arithmetic"]);
     let e64 = f64::EPSILON;
-    let lhs64 = ne_bytes(&[
+    let lhs64_values = [
         C64 {
             re: 1.0 + e64,
             im: 1.0,
@@ -1429,16 +1429,18 @@ fn complex_multiply_contraction_agrees_between_flat_and_strided() {
             re: 1.0 / 3.0,
             im: 2.0 / 3.0,
         },
-    ]);
-    let rhs64 = ne_bytes(&[
+    ];
+    let lhs64 = ne_bytes(&lhs64_values);
+    let rhs64_values = [
         C64 {
             re: 1.0 - e64,
             im: 1.0,
         },
         C64 { re: 3.0, im: 1.5 },
-    ]);
+    ];
+    let rhs64 = ne_bytes(&rhs64_values);
     let e32 = f32::EPSILON;
-    let lhs32 = ne_bytes(&[
+    let lhs32_values = [
         C32 {
             re: 1.0 + e32,
             im: 1.0,
@@ -1447,16 +1449,40 @@ fn complex_multiply_contraction_agrees_between_flat_and_strided() {
             re: 1.0 / 3.0,
             im: 2.0 / 3.0,
         },
-    ]);
-    let rhs32 = ne_bytes(&[
+    ];
+    let lhs32 = ne_bytes(&lhs32_values);
+    let rhs32_values = [
         C32 {
             re: 1.0 - e32,
             im: 1.0,
         },
         C32 { re: 3.0, im: 1.5 },
-    ]);
-    for (dtype, lhs, rhs) in [(DType::C64, lhs64, rhs64), (DType::C32, lhs32, rhs32)] {
+    ];
+    let rhs32 = ne_bytes(&rhs32_values);
+    // The elementwise MUL pins every rounding (t4a_cuda_mul_unfused, #55): four
+    // products and two sums, none fused, which is exactly the host's product.
+    let host64: Vec<C64> = lhs64_values
+        .iter()
+        .zip(&rhs64_values)
+        .map(|(l, r)| C64 {
+            re: l.re * r.re - l.im * r.im,
+            im: l.re * r.im + l.im * r.re,
+        })
+        .collect();
+    let host32: Vec<C32> = lhs32_values
+        .iter()
+        .zip(&rhs32_values)
+        .map(|(l, r)| C32 {
+            re: l.re * r.re - l.im * r.im,
+            im: l.re * r.im + l.im * r.re,
+        })
+        .collect();
+    for (dtype, lhs, rhs, host) in [
+        (DType::C64, lhs64, rhs64, ne_bytes(&host64)),
+        (DType::C32, lhs32, rhs32, ne_bytes(&host32)),
+    ] {
         let flat = flat_binary_on(&session, StridedBinaryOp::Mul, dtype, &lhs, &rhs);
+        assert_eq!(flat, host, "Mul {dtype:?}: the unfused host product");
         for general in [false, true] {
             let (out, _) = strided_binary_on(
                 &session,

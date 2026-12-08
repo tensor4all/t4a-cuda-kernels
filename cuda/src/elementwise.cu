@@ -326,7 +326,7 @@ __device__ __forceinline__ void binary_complex_body(void* out, const void* lhs, 
     } else if (op == T4A_CUDA_BINARY_SUB) {
       result = t4a_cuda_sub<C>(l, r);
     } else {
-      result = t4a_cuda_mul<C>(l, r);
+      result = t4a_cuda_mul_unfused<C>(l, r);
     }
     static_cast<C*>(out)[index] = result;
     return;
@@ -880,7 +880,7 @@ __device__ __forceinline__ C strided_binary_complex(int op, C l, C r) {
     case T4A_CUDA_STRIDED_BINARY_SUB:
       return t4a_cuda_sub<C>(l, r);
     case T4A_CUDA_STRIDED_BINARY_MUL:
-      return t4a_cuda_mul<C>(l, r);
+      return t4a_cuda_mul_unfused<C>(l, r);
     case T4A_CUDA_STRIDED_BINARY_DIV:
       return t4a_cuda_div_complex(l, r);
     default:

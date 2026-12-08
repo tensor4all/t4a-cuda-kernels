@@ -178,7 +178,9 @@ offset and the batch stride stay runtime scalars.
 
 - Float and complex arithmetic are IEEE; no fast-math, no flush-to-zero. FMA
   contraction is the compiler default, so results match a CPU reference within
-  tolerance, not bit-for-bit.
+  tolerance, not bit-for-bit. The exception is the complex `MUL` of the elementwise
+  entries (flat, strided, tiled), whose roundings are pinned (see "Bit identity" in
+  Revision 15).
 - Integer add/sub/mul wrap (two's-complement via unsigned arithmetic). No other
   integer operation is exported.
 - Bool is a byte holding 0 or 1; only movement entries accept it.
@@ -890,9 +892,16 @@ value helpers the new entries call).
   revision-14 golden documents the same class): the GPU's `FMUL`/`FFMA`/`DMUL`/`DFMA`
   propagate one input NaN chosen by operand position, and the compiler may commute a
   product's operands differently in two bodies. A NaN result is a NaN in both; a
-  non-NaN result is bit-identical. Both entries must be compiled with the same
-  options: the complex `MUL` (`a*b - c*d`) contracts as `--fmad` decides, for the flat
-  entry, the strided entry and the fused emitter alike, and
+  non-NaN result is bit-identical. The complex `MUL` of the flat (`t4a_cuda_mul`,
+  `t4a_cuda_binary`), strided and tiled entries is `t4a_cuda_mul_unfused`: four
+  products and two sums, each rounded on its own (`__fmul_rn`/`__fsub_rn`/`__fadd_rn`,
+  `__dmul_rn`/`__dsub_rn`/`__dadd_rn`), which neither NVVM nor ptxas contracts. Its
+  result therefore does not depend on `--fmad` or on the kernel body it is inlined
+  into, and equals the host's `(ac - bd, ad + bc)`. (Until t4a-cuda-kernels#55 it was
+  the plain `a*b - c*d`, and the compiler fused a different product into the
+  imaginary part of the strided and the tiled body: one ulp apart.) The fused
+  emitter, the reductions and the linear-algebra kernels keep the contractible
+  `t4a_cuda_mul`, so they are equal to these entries at the tolerance level only.
   `tests/gpu_strided_elementwise.rs` checks contraction-sensitive operands under the
   default options.
 - **Destination.** `out_layout` must be a destination (no stride-zero axis with

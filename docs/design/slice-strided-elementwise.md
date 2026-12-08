@@ -40,7 +40,11 @@ bit-identical under the same compile options. A NaN result's sign and payload fo
 golden already does for reductions). Tests compare bits, treating NaN components as equal to NaN components, and a
 directed test feeds contraction-sensitive complex products to both entries. (A first attempt pinned the complex `MUL`
 contraction with explicit `fma` intrinsics; review showed it would split the flat entry from the fused emitter's
-`t4a_cuda_mul` under `--fmad=false`, and the mismatch it chased was NaN-only, so it was dropped.)
+`t4a_cuda_mul` under `--fmad=false`, and the mismatch it chased was NaN-only, so it was dropped.) The tiled entry of
+revision 16 then showed a non-NaN one-ulp difference (t4a-cuda-kernels#55): the compiler had fused `lhs.im * rhs.re` into
+the imaginary part in the strided body and `lhs.re * rhs.im` in the tiled one. The complex `MUL` of the flat, strided
+and tiled entries is now `t4a_cuda_mul_unfused` (`abi.cuh`), with no FMA at all: `_rn` products and sums, which no
+compiler pass contracts, so it is also the `--fmad=false` result and does not split from the fused emitter there.
 
 ## Validation
 

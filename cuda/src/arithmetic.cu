@@ -40,8 +40,8 @@ __device__ __forceinline__ void mul_body(void* out, const void* lhs, const void*
                                          long long len) {
   long long index;
   if (t4a_cuda_tail_index(&index, len)) {
-    static_cast<T*>(out)[index] =
-        t4a_cuda_mul<T>(static_cast<const T*>(lhs)[index], static_cast<const T*>(rhs)[index]);
+    static_cast<T*>(out)[index] = t4a_cuda_mul_unfused<T>(static_cast<const T*>(lhs)[index],
+                                                          static_cast<const T*>(rhs)[index]);
   }
 }
 

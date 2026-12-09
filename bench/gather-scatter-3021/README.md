@@ -57,9 +57,15 @@ even when a step fails and the script stops early.
 ## Jobs (paste-ready; primerose: `-p gpu`, at most `-c 4`)
 
 Assumed, not verified from this host: `--gres=gpu:1` is how primerose hands out one
-GPU, and `nvcc`/`libnvrtc`/`cuobjdump` are on `PATH`/`LD_LIBRARY_PATH` in a batch
-job (add the site's `module load cuda` inside `--wrap` if they are not). Steps 1,
-2 and 4 need the GPU; step 3 (resource usage) needs only `nvcc` and `cuobjdump`.
+GPU, and the CUDA toolkit (`nvcc`, `libnvrtc`, `cuobjdump`) plus `python3` is on
+`PATH`/`LD_LIBRARY_PATH` in a batch job (add the site's `module load cuda` inside
+`--wrap` if not). Steps 1, 2 and 4 need a GPU. Step 3 (resource usage) needs only
+the toolkit and no GPU.
+
+`run.sh` defaults the architecture with
+`export T4A_CUDA_ARCH="${T4A_CUDA_ARCH:-sm_80}"`; the same resolved value is
+passed to NVRTC and to `scripts/resource-usage.sh -a`, and `env.txt` records it
+as `resource_usage_arch=...`.
 
 ```bash
 cd ~/t4a-3021

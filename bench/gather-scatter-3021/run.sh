@@ -35,6 +35,8 @@ measured="$(cd "${2:?measured checkout}" && pwd)"
 out="${3:?out dir}"
 mkdir -p "$out"
 export CARGO_BUILD_JOBS=4 OMP_NUM_THREADS=4
+# NVRTC (step 1) and resource-usage (step 3) share this architecture; default it
+# here so the job never passes an empty -a.
 export T4A_CUDA_ARCH="${T4A_CUDA_ARCH:-sm_80}"
 
 measured_head="$(git -C "$measured" rev-parse HEAD)"

@@ -1,6 +1,6 @@
 [package]
 name = "t4a-cuda-kernels"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT OR Apache-2.0"
@@ -167,4 +167,18 @@ required-features = ["gpu-tests"]
 [[test]]
 name = "gpu_tril_dus"
 path = "tests/gpu_tril_dus.rs"
+required-features = ["gpu-tests"]
+
+# Measurement tool for tenferro-rs#3021: NVRTC compile time and cubin size of one
+# translation unit, read from any checkout. Needs libnvrtc, no GPU.
+[[example]]
+name = "nvrtc_compile_time"
+path = "examples/nvrtc_compile_time.rs"
+required-features = ["gpu-tests"]
+
+# Rank sweep (1..25, f64/c64) of the fixed-array gather and scatter-add entries
+# for tenferro-rs#3021. Needs a GPU.
+[[example]]
+name = "bench_gather_scatter_rank"
+path = "examples/bench_gather_scatter_rank.rs"
 required-features = ["gpu-tests"]

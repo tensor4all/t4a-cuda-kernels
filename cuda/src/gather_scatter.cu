@@ -65,67 +65,56 @@ __device__ __forceinline__ void gather_body(void* out_ptr,
   const T* operand = static_cast<const T*>(operand_ptr);
   const I* indices = static_cast<const I*>(indices_ptr);
 
+  // Every axis walk is a runtime loop (`#pragma unroll 1`) bounded by the
+  // operand's own rank or map length, and every layout or plan entry is read
+  // with a plain runtime subscript of the by-value parameter, which the compiler
+  // lowers to an indexed constant-bank load (the shape of `t4a_cuda_decode`).
   // Window offsets and clamped starts fold straight into the operand address and
-  // the batch coordinates fold straight into the index-tensor address, so the
-  // kernel carries no per-axis metadata array: every subscript of a by-value POD
-  // is a loop constant, and the runtime axes (a dimension map or a plan entry) go
-  // through `t4a_cuda_axis_value` (see t4a/abi.cuh). Registers therefore stay
-  // where occupancy wants them.
+  // the batch coordinates into the index-tensor address, so the kernel keeps no
+  // per-axis array. Unrolling these walks over T4A_CUDA_MAX_RANK = 25 with a
+  // masked per-rank select made the NVRTC compile of this unit take minutes
+  // (tenferro-rs#3021).
   const bool vector_present = plan.index_vector_dim < indices_layout.rank;
   const long long component_stride =
-      vector_present ? t4a_cuda_axis_value(indices_layout.strides, plan.index_vector_dim) : 0;
+      vector_present ? indices_layout.strides[plan.index_vector_dim] : 0;
 
   long long in_index = operand_layout.offset;
   long long out_index = out_layout.offset;
   long long indices_base = indices_layout.offset;
   long long rest = flat;
   int batch_position = 0;
-#pragma unroll
-  for (int out_axis = 0; out_axis < T4A_CUDA_MAX_RANK; ++out_axis) {
-    if (out_axis < out_layout.rank) {
-      const long long extent = out_layout.extents[out_axis];
-      const long long coordinate = rest % extent;
-      // No axis reads the quotient of the last axis, so it is not formed (a
-      // 64-bit division is a multi-instruction sequence).
-      if (out_axis + 1 < out_layout.rank) {
-        rest /= extent;
-      }
-      out_index += coordinate * out_layout.strides[out_axis];
-      int window_pos = -1;
-      // Runtime-bounded over `plan.window_rank` rather than unrolled over
-      // `T4A_CUDA_MAX_RANK`: `plan.offset_dims` is in the by-value parameter
-      // bank (indexed LDC), and avoiding nested unrolling over MAX_RANK keeps
-      // compile time bounded when MAX_RANK = 25 (t4a-cuda-kernels#41).
 #pragma unroll 1
-      for (int pos = 0; pos < plan.window_rank; ++pos) {
-        if (plan.offset_dims[pos] == out_axis) {
-          window_pos = pos;
-          break;
-        }
+  for (int out_axis = 0; out_axis < out_layout.rank; ++out_axis) {
+    const long long extent = out_layout.extents[out_axis];
+    const long long coordinate = rest % extent;
+    rest /= extent;
+    out_index += coordinate * out_layout.strides[out_axis];
+    int window_pos = -1;
+#pragma unroll 1
+    for (int pos = 0; pos < plan.window_rank; ++pos) {
+      if (plan.offset_dims[pos] == out_axis) {
+        window_pos = pos;
+        break;
       }
-      if (window_pos >= 0) {
-        const int operand_axis =
-            static_cast<int>(t4a_cuda_axis_value(plan.window_dims, window_pos));
-        in_index += coordinate * t4a_cuda_axis_value(operand_layout.strides, operand_axis);
-      } else {
-        const int tensor_axis = index_batch_axis(batch_position, vector_present,
-                                                 plan.index_vector_dim);
-        indices_base += coordinate * t4a_cuda_axis_value(indices_layout.strides, tensor_axis);
-        ++batch_position;
-      }
+    }
+    if (window_pos >= 0) {
+      const int operand_axis = static_cast<int>(plan.window_dims[window_pos]);
+      in_index += coordinate * operand_layout.strides[operand_axis];
+    } else {
+      const int tensor_axis =
+          index_batch_axis(batch_position, vector_present, plan.index_vector_dim);
+      indices_base += coordinate * indices_layout.strides[tensor_axis];
+      ++batch_position;
     }
   }
 
-#pragma unroll
-  for (int component = 0; component < T4A_CUDA_MAX_RANK; ++component) {
-    if (component < plan.start_map_len) {
-      const I start = index_component(indices, indices_base, component_stride, component);
-      const int operand_axis = static_cast<int>(plan.start_index_map[component]);
-      const long long dim = t4a_cuda_axis_value(operand_layout.extents, operand_axis);
-      const long long window = t4a_cuda_axis_value(plan.slice_sizes, operand_axis);
-      in_index += clamp_window_start<I>(start, dim, window) *
-                  t4a_cuda_axis_value(operand_layout.strides, operand_axis);
-    }
+#pragma unroll 1
+  for (int component = 0; component < plan.start_map_len; ++component) {
+    const I start = index_component(indices, indices_base, component_stride, component);
+    const int operand_axis = static_cast<int>(plan.start_index_map[component]);
+    in_index += clamp_window_start<I>(start, operand_layout.extents[operand_axis],
+                                      plan.slice_sizes[operand_axis]) *
+                operand_layout.strides[operand_axis];
   }
 
   static_cast<T*>(out_ptr)[out_index] = operand[in_index];
@@ -133,6 +122,13 @@ __device__ __forceinline__ void gather_body(void* out_ptr,
 
 // Shared scatter addressing: decodes one update element into a destination
 // offset, or returns false when the window does not fit the operand.
+//
+// Runtime axis loops with indexed constant-bank loads, as in `gather_body`. The
+// per-axis clamped base is recomputed where it is checked instead of being kept
+// in a `[T4A_CUDA_MAX_RANK]` array: a runtime-indexed thread-local array would
+// live in the stack frame, while the recomputation only re-reads the (cached)
+// index components. Matching rules are unchanged: an update axis takes the first
+// matching window position, an operand axis the last.
 template <typename I>
 __device__ __forceinline__ bool scatter_destination(long long flat,
                                                     long long* destination,
@@ -141,103 +137,64 @@ __device__ __forceinline__ bool scatter_destination(long long flat,
                                                     const t4a_cuda_layout& updates_layout,
                                                     const t4a_cuda_scatter_plan& plan,
                                                     const I* indices) {
-  // Clamped starts accumulate in `base`, which is addressed with unrolled literal
-  // subscripts plus an arithmetic mask (see t4a_cuda_axis_add in t4a/abi.cuh) and
-  // therefore stays in registers. Everything else folds into scalars: the update
-  // coordinate is decoded inside the axis walk, the batch coordinates fold into
-  // the index-tensor address, the window offset into one accumulator and the
-  // window shape is derived where it is needed. The live metadata therefore stays
-  // small enough not to cost occupancy.
-  long long base[T4A_CUDA_MAX_RANK];
-#pragma unroll
-  for (int axis = 0; axis < T4A_CUDA_MAX_RANK; ++axis) {
-    base[axis] = 0;
-  }
-
   const bool vector_present = plan.index_vector_dim < indices_layout.rank;
   const long long component_stride =
-      vector_present ? t4a_cuda_axis_value(indices_layout.strides, plan.index_vector_dim) : 0;
+      vector_present ? indices_layout.strides[plan.index_vector_dim] : 0;
 
   long long window_offset = 0;
   long long indices_base = indices_layout.offset;
   long long rest = flat;
   int batch_position = 0;
-#pragma unroll
-  for (int axis = 0; axis < T4A_CUDA_MAX_RANK; ++axis) {
-    if (axis < updates_layout.rank) {
-      const long long extent = updates_layout.extents[axis];
-      const long long coordinate = rest % extent;
-      rest /= extent;
-      int window_pos = -1;
-      // Runtime-bounded over `plan.window_rank` (constant-bank load) to avoid
-      // quadratic/cubic unroll blow-up at T4A_CUDA_MAX_RANK = 25.
 #pragma unroll 1
-      for (int pos = 0; pos < plan.window_rank; ++pos) {
-        if (plan.update_window_dims[pos] == axis) {
-          window_pos = pos;
-          break;
-        }
+  for (int axis = 0; axis < updates_layout.rank; ++axis) {
+    const long long extent = updates_layout.extents[axis];
+    const long long coordinate = rest % extent;
+    rest /= extent;
+    int window_pos = -1;
+#pragma unroll 1
+    for (int pos = 0; pos < plan.window_rank; ++pos) {
+      if (plan.update_window_dims[pos] == axis) {
+        window_pos = pos;
+        break;
       }
-      if (window_pos >= 0) {
-        const int operand_axis =
-            static_cast<int>(t4a_cuda_axis_value(plan.window_dims, window_pos));
-        window_offset += coordinate * t4a_cuda_axis_value(out_layout.strides, operand_axis);
-      } else {
-        const int tensor_axis = index_batch_axis(batch_position, vector_present,
-                                                 plan.index_vector_dim);
-        indices_base += coordinate * t4a_cuda_axis_value(indices_layout.strides, tensor_axis);
-        ++batch_position;
-      }
+    }
+    if (window_pos >= 0) {
+      const int operand_axis = static_cast<int>(plan.window_dims[window_pos]);
+      window_offset += coordinate * out_layout.strides[operand_axis];
+    } else {
+      const int tensor_axis =
+          index_batch_axis(batch_position, vector_present, plan.index_vector_dim);
+      indices_base += coordinate * indices_layout.strides[tensor_axis];
+      ++batch_position;
     }
   }
 
   // The window shape comes from the updates extents; every other operand axis is
-  // covered by the scattered start alone.
-#pragma unroll
-  for (int component = 0; component < T4A_CUDA_MAX_RANK; ++component) {
-    if (component < plan.scatter_map_len) {
-      const I start = index_component(indices, indices_base, component_stride, component);
-      const int axis = static_cast<int>(plan.scatter_dims[component]);
-      int window_pos = -1;
-#pragma unroll 1
-      for (int pos = 0; pos < plan.window_rank; ++pos) {
-        if (plan.window_dims[pos] == axis) {
-          window_pos = pos;
-        }
-      }
-      const long long shape =
-          window_pos >= 0
-              ? t4a_cuda_axis_value(updates_layout.extents,
-                                    static_cast<int>(plan.update_window_dims[window_pos]))
-              : 1;
-      t4a_cuda_axis_add(base, axis,
-                        clamp_window_start<I>(
-                            start, t4a_cuda_axis_value(out_layout.extents, axis), shape));
-    }
-  }
-
-  // A window that does not fit the operand skips this update.
+  // covered by the scattered start alone. A window that does not fit the operand
+  // skips this update.
   long long offset = out_layout.offset;
-#pragma unroll
-  for (int axis = 0; axis < T4A_CUDA_MAX_RANK; ++axis) {
-    if (axis < out_layout.rank) {
-      int window_pos = -1;
 #pragma unroll 1
-      for (int pos = 0; pos < plan.window_rank; ++pos) {
-        if (plan.window_dims[pos] == axis) {
-          window_pos = pos;
-        }
+  for (int axis = 0; axis < out_layout.rank; ++axis) {
+    long long shape = 1;
+#pragma unroll 1
+    for (int pos = 0; pos < plan.window_rank; ++pos) {
+      if (plan.window_dims[pos] == axis) {
+        shape = updates_layout.extents[plan.update_window_dims[pos]];
       }
-      const long long shape =
-          window_pos >= 0
-              ? t4a_cuda_axis_value(updates_layout.extents,
-                                    static_cast<int>(plan.update_window_dims[window_pos]))
-              : 1;
-      if (base[axis] + shape > out_layout.extents[axis]) {
-        return false;
-      }
-      offset += base[axis] * out_layout.strides[axis];
     }
+    long long base = 0;
+#pragma unroll 1
+    for (int component = 0; component < plan.scatter_map_len; ++component) {
+      if (plan.scatter_dims[component] != axis) {
+        continue;
+      }
+      const I start = index_component(indices, indices_base, component_stride, component);
+      base += clamp_window_start<I>(start, out_layout.extents[axis], shape);
+    }
+    if (base + shape > out_layout.extents[axis]) {
+      return false;
+    }
+    offset += base * out_layout.strides[axis];
   }
   *destination = offset + window_offset;
   return true;

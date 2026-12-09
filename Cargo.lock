@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "t4a-cuda-kernels"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "cbrng",
  "cudarc",

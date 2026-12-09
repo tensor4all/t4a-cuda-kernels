@@ -18,14 +18,14 @@
 //! Needs the NVRTC shared library (libnvrtc) but no GPU.
 
 use std::ffi::CString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use cudarc::nvrtc::{result, sys};
 
 const INCLUDE_LINE: &str = "#include <t4a/abi.cuh>";
 
-fn compose(root: &PathBuf, module: &str) -> String {
+fn compose(root: &Path, module: &str) -> String {
     let header = std::fs::read_to_string(root.join("cuda/include/t4a/abi.cuh"))
         .expect("read cuda/include/t4a/abi.cuh");
     let source = std::fs::read_to_string(root.join(format!("cuda/src/{module}.cu")))
@@ -72,9 +72,10 @@ fn compile_once(text: &str, module: &str, arch: &str) -> (f64, usize) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let root = PathBuf::from(args.first().expect(
-        "usage: nvrtc_compile_time <checkout-dir> [module] [arch] [reps]",
-    ));
+    let root = PathBuf::from(
+        args.first()
+            .expect("usage: nvrtc_compile_time <checkout-dir> [module] [arch] [reps]"),
+    );
     let module = args.get(1).map(String::as_str).unwrap_or("gather_scatter");
     let arch = args.get(2).map(String::as_str).unwrap_or("sm_80");
     let reps: usize = args.get(3).map(|r| r.parse().unwrap()).unwrap_or(1);

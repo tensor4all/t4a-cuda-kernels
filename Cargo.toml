@@ -175,3 +175,10 @@ required-features = ["gpu-tests"]
 name = "nvrtc_compile_time"
 path = "examples/nvrtc_compile_time.rs"
 required-features = ["gpu-tests"]
+
+# Rank sweep (1..25, f64/c64) of the fixed-array gather and scatter-add entries
+# for tenferro-rs#3021. Needs a GPU.
+[[example]]
+name = "bench_gather_scatter_rank"
+path = "examples/bench_gather_scatter_rank.rs"
+required-features = ["gpu-tests"]

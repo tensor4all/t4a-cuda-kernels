@@ -168,3 +168,10 @@ required-features = ["gpu-tests"]
 name = "gpu_tril_dus"
 path = "tests/gpu_tril_dus.rs"
 required-features = ["gpu-tests"]
+
+# Measurement tool for tenferro-rs#3021: NVRTC compile time and cubin size of one
+# translation unit, read from any checkout. Needs libnvrtc, no GPU.
+[[example]]
+name = "nvrtc_compile_time"
+path = "examples/nvrtc_compile_time.rs"
+required-features = ["gpu-tests"]

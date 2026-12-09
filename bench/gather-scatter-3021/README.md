@@ -36,6 +36,8 @@ git -C cand worktree add ../v0.5.0 t4a-cuda-kernels-v0.5.0
 --porcelain` before and after the run, which a reviewer can check stayed empty.
 If the measured working tree is dirty, steps 1 and 2 read its working tree while
 step 3 measures the recorded commit; `measured_status` makes that visible.
+`measured_status_after` is written from the script's exit trap, so it is there
+even when a step fails and the script stops early.
 
 ## Jobs (paste-ready; primerose: `-p gpu`, at most `-c 4`)
 

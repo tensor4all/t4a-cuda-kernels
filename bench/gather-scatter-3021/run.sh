@@ -21,7 +21,8 @@
 #
 # The measured checkout is read, never written: `measured_status` in env.txt is
 # its `git status --porcelain` before the run (empty means untouched), and
-# `measured_status_after` is the same after it.
+# `measured_status_after` is the same after it. The after-value is written from
+# the EXIT trap, so it is recorded even when a step fails and the script stops.
 set -euo pipefail
 tools="$(cd "${1:?tools checkout}" && pwd)"
 measured="$(cd "${2:?measured checkout}" && pwd)"
@@ -32,6 +33,20 @@ export T4A_CUDA_ARCH="${T4A_CUDA_ARCH:-sm_80}"
 
 measured_head="$(git -C "$measured" rev-parse HEAD)"
 measured_status="$(git -C "$measured" status --porcelain)"
+
+bench_tree=""
+cleanup() {
+    local rc=$?
+    if [ -n "$bench_tree" ]; then
+        git -C "$measured" worktree remove --force "$bench_tree" >/dev/null 2>&1 \
+            || rm -rf "$bench_tree"
+    fi
+    # Every exit path, including a failing step: a review that says "the measured
+    # tree stayed clean" must not depend on all three steps having succeeded.
+    echo "measured_status_after=$(git -C "$measured" status --porcelain)" >> "$out/env.txt"
+    exit "$rc"
+}
+trap cleanup EXIT
 
 {
     echo "host=$(hostname) date=$(date -Is)"
@@ -61,16 +76,11 @@ measured_status="$(git -C "$measured" status --porcelain)"
 # second run repeatable: nothing is appended anywhere, so no duplicate target can
 # appear.
 bench_tree="$(mktemp -d "${TMPDIR:-/tmp}/t4a3021-bench.XXXXXX")"
-cleanup() {
-    git -C "$measured" worktree remove --force "$bench_tree" >/dev/null 2>&1 \
-        || rm -rf "$bench_tree"
-}
-trap cleanup EXIT
 git -C "$measured" worktree add --detach "$bench_tree" "$measured_head" >/dev/null
 mkdir -p "$bench_tree/examples"
 cp "$tools/examples/bench_gather_scatter_rank.rs" "$bench_tree/examples/"
 (cd "$bench_tree" && cargo run --release -j4 --features gpu-tests \
     --example bench_gather_scatter_rank) 2>&1 | tee "$out/bench.txt"
 
-# Still empty: the run did not write to the measured checkout.
-echo "measured_status_after=$(git -C "$measured" status --porcelain)" >> "$out/env.txt"
+# Still empty (written by cleanup, also when a step above failed): the run did
+# not write to the measured checkout.

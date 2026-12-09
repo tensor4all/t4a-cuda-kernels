@@ -12,9 +12,9 @@ same four things with the same code (`run.sh`):
    stack, local, ptxas spill stores/loads and the static SASS `LDL`/`STL` count.
    This is the row the review of #66 deferred: the entries
    `t4a_cuda_gather` and `t4a_cuda_scatter_add`, 0.5.0 vs 0.5.1. It needs
-   `nvcc`/`cuobjdump` but no GPU, and compiles every entry (the script has no
-   per-entry switch), so the runbook keeps the full table and compares the two
-   rows by their `entry` column;
+   `nvcc`, `cuobjdump` and `python3`, but no GPU, and compiles every entry (the
+   script has no per-entry switch), so the runbook keeps the full table and
+   compares the two rows by their `entry` column;
 4. execution time of the fixed-array gather and scatter-add entries at ranks
    1, 2, 4, 8, 9, 16, 25 for f64 and c64 (complex of two f64)
    (`examples/bench_gather_scatter_rank.rs`). 0.4.x has MAX_RANK = 8, so ranks
@@ -26,7 +26,8 @@ temporary detached `git worktree` of the measured commit (cargo discovers
 manifest); the worktree is removed and `git worktree prune` runs when the run
 ends, so a second run cannot append a duplicate target either.
 
-Each of the three jobs writes all four `out/<v>/*.txt` files for its version.
+Each of the three jobs writes all four result files (`nvrtc.txt`, `test.txt`,
+`resource-usage.txt`, `bench.txt`) plus `env.txt` for its version.
 Table (a) uses `nvrtc.txt` from the three jobs, table (b) `bench.txt` from each
 version, and table (c) `resource-usage.txt` from every version; the deferred
 evidence for #66 is the 0.5.0 vs 0.5.1 rows of `t4a_cuda_gather` and
@@ -59,8 +60,10 @@ even when a step fails and the script stops early.
 Assumed, not verified from this host: `--gres=gpu:1` is how primerose hands out one
 GPU, and the CUDA toolkit (`nvcc`, `libnvrtc`, `cuobjdump`) plus `python3` is on
 `PATH`/`LD_LIBRARY_PATH` in a batch job (add the site's `module load cuda` inside
-`--wrap` if not). Steps 1, 2 and 4 need a GPU. Step 3 (resource usage) needs only
-the toolkit and no GPU.
+`--wrap` if not). The batch job requests the GPU for steps 2
+(`gpu_gather_scatter`) and 4 (rank sweep). Step 1 needs only `libnvrtc`, and step
+3 needs only `nvcc`, `cuobjdump` and `python3`; neither step 1 nor step 3 needs a
+GPU.
 
 `run.sh` defaults the architecture with
 `export T4A_CUDA_ARCH="${T4A_CUDA_ARCH:-sm_80}"`; the same resolved value is

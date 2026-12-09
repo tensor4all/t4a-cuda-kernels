@@ -13,6 +13,12 @@ Measures, for the 0.4.x-equivalent baseline (`t4a-cuda-kernels-v0.4.0`), 0.5.0
    (`examples/bench_gather_scatter_rank.rs`). 0.4.x has MAX_RANK = 8, so ranks
    9, 16 and 25 print `skipped` for it.
 
+`run.sh` never writes to the measured checkout. The rank sweep is built in a
+temporary detached `git worktree` of the measured commit (cargo discovers
+`examples/*.rs` by itself, so no `[[example]]` entry has to be added to any
+manifest); the worktree is removed when the run ends, so a second run cannot
+append a duplicate target either.
+
 Acceptance target (owner): gather_scatter compiles in about 50 s or less on primerose.
 
 ## Checkout (login node, once)
@@ -25,7 +31,11 @@ git -C cand worktree add ../v0.4.0 t4a-cuda-kernels-v0.4.0
 git -C cand worktree add ../v0.5.0 t4a-cuda-kernels-v0.5.0
 ```
 
-`run.sh` records the exact commit of each checkout in `env.txt`.
+`run.sh` records the exact commit of each checkout in `env.txt`, together with
+`measured_status` / `measured_status_after`: `git -C <measured> status
+--porcelain` before and after the run, which a reviewer can check stayed empty.
+If the measured working tree is dirty, steps 1 and 2 read its working tree while
+step 3 measures the recorded commit; `measured_status` makes that visible.
 
 ## Jobs (paste-ready; primerose: `-p gpu`, at most `-c 4`)
 
@@ -52,7 +62,9 @@ tools checkout's `target/` (cargo serialises on its lock).
 - `out/<v>/nvrtc.txt`: `summary ... min_s=<s> median_s=<s> cubin_bytes=<n>` → table (a).
 - `out/<v>/test.txt`: `test result: ok.` for the version's own tests.
 - `out/<v>/bench.txt`: one `case=... rank=... dtype=... median_us=... check=ok` line
-  per cell → table (b). A `check=MISMATCH` line invalidates that cell.
+  per cell → table (b). A `check=MISMATCH` line invalidates that cell. This step
+  compiles the crate and its dependencies again in the temporary worktree (its own
+  `target/`, removed with it), so it takes a build on top of the timings.
 
 The NVRTC options are `--gpu-architecture=sm_80 --std=c++17`; the source is
 composed as `kernel_sources::compose` does (header prepended). A consumer that

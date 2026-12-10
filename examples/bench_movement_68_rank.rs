@@ -5,8 +5,11 @@
 //! admits).
 //!
 //! Covers every fixed-array entry modified by #68:
-//! - `movement`: `broadcast_in_dim`, `concatenate_copy`
-//! - `diagonal`: `extract_diagonal`, `embed_diagonal_copy`, `tril_view`
+//! - `movement`: `broadcast_in_dim` (including rank-0 scalar input with `dims = []`
+//!   into rank-1 output), `concatenate_copy`
+//! - `diagonal`: `extract_diagonal` (both `(1, 0)` and `(0, 1)` axis orders),
+//!   `embed_diagonal_copy` (`(0, 1)` and `(1, 0)`, with `(0, 0)` at rank 2 where
+//!   `in_rank == 1`), `tril_view` (`k = 0`) and `triu_view` (`k = 1`)
 //! - `window`: `slice`, `dynamic_slice`, `dynamic_update_slice`, `pad`
 //!
 //! Each case moves ~2^22 elements where possible (diagonal rank-2 uses a 2048^2
@@ -32,7 +35,7 @@ use gpu::{download, launch_async, pub_sync, upload, Session, Slot};
 use t4a_cuda_kernels::{
     plan_broadcast_in_dim, plan_concatenate_copy, plan_dynamic_slice, plan_dynamic_update_slice,
     plan_embed_diagonal_copy, plan_extract_diagonal, plan_pad, plan_slice, plan_tril_view,
-    CAxisValues, CLayout, DType, Entry, Layout, MAX_RANK,
+    plan_triu_view, CAxisValues, CLayout, DType, Entry, Layout, MAX_RANK,
 };
 
 const TARGET_ELEMS: i64 = 1 << 22;
@@ -160,6 +163,56 @@ fn bench_broadcast_in_dim(session: &Session, rank: usize, dtype: DType, width: u
     report("broadcast_in_dim", rank, width, out_len, median, min, ok);
 }
 
+fn bench_broadcast_in_dim_scalar(session: &Session, dtype: DType, width: usize) {
+    let function = session.function(Entry::BroadcastInDim.name());
+    let out_extents = [TARGET_ELEMS];
+    let out_len = TARGET_ELEMS;
+    let in_len = 1i64;
+    let dims: [i64; 0] = [];
+    let out_layout = layout(&out_extents);
+    let in_layout = layout(&[]);
+    let launch = plan_broadcast_in_dim(dtype, &out_layout, out_len, &in_layout, in_len, &dims)
+        .expect("plan_broadcast_in_dim_scalar");
+    let host_in = values(1, width);
+    let src = upload(session, &host_in);
+    let dst = upload(session, &vec![f64::NAN; out_len as usize * width]);
+    let out_c = CLayout::new(&out_layout);
+    let in_c = CLayout::new(&in_layout);
+    let dims_c = CAxisValues::new(&dims).expect("CAxisValues");
+    let mut run = || {
+        let mut slots = [
+            Slot::ptr(&dst),
+            Slot::ptr(&src),
+            Slot::i32(dtype.tag()),
+            Slot::layout(&out_c),
+            Slot::layout(&in_c),
+            Slot::axis_values(&dims_c),
+            Slot::i64(out_len),
+        ];
+        launch_async(function, &launch, session.stream(), &mut slots);
+    };
+    run();
+    pub_sync(session.stream());
+    let got: Vec<f64> = download(session, &dst, out_len as usize * width);
+    let mut ok = true;
+    for f in 0..out_len as usize {
+        if got[f * width..(f + 1) * width] != host_in[..width] {
+            ok = false;
+            break;
+        }
+    }
+    let (median, min) = time_launches(session, &mut run);
+    report(
+        "broadcast_in_dim_scalar",
+        1,
+        width,
+        out_len,
+        median,
+        min,
+        ok,
+    );
+}
+
 fn bench_concatenate_copy(session: &Session, rank: usize, dtype: DType, width: usize) {
     let function = session.function(Entry::ConcatenateCopy.name());
     let tail = tail_extents(rank - 1, 16);
@@ -217,7 +270,15 @@ fn bench_concatenate_copy(session: &Session, rank: usize, dtype: DType, width: u
     report("concatenate_copy", rank, width, in_len, median, min, ok);
 }
 
-fn bench_extract_diagonal(session: &Session, rank: usize, dtype: DType, width: usize) {
+fn bench_extract_diagonal(
+    session: &Session,
+    rank: usize,
+    dtype: DType,
+    width: usize,
+    axis_a: u32,
+    axis_b: u32,
+    case: &str,
+) {
     let function = session.function(Entry::ExtractDiagonal.name());
     let (d, bulk, tail) = if rank == 2 {
         (2048i64, 1i64, Vec::new())
@@ -240,8 +301,16 @@ fn bench_extract_diagonal(session: &Session, rank: usize, dtype: DType, width: u
     let out_len: i64 = out_extents.iter().product();
     let in_layout = layout(&in_extents);
     let out_layout = layout(&out_extents);
-    let launch = plan_extract_diagonal(dtype, &in_layout, in_len, &out_layout, out_len, 1, 0)
-        .expect("plan_extract_diagonal");
+    let launch = plan_extract_diagonal(
+        dtype,
+        &in_layout,
+        in_len,
+        &out_layout,
+        out_len,
+        axis_a,
+        axis_b,
+    )
+    .expect("plan_extract_diagonal");
     let host_in = values(in_len as usize, width);
     let src = upload(session, &host_in);
     let dst = upload(session, &vec![f64::NAN; out_len as usize * width]);
@@ -254,8 +323,8 @@ fn bench_extract_diagonal(session: &Session, rank: usize, dtype: DType, width: u
             Slot::i32(dtype.tag()),
             Slot::layout(&out_c),
             Slot::layout(&in_c),
-            Slot::i32(1),
-            Slot::i32(0),
+            Slot::i32(axis_a as i32),
+            Slot::i32(axis_b as i32),
             Slot::i64(out_len),
         ];
         launch_async(function, &launch, session.stream(), &mut slots);
@@ -280,10 +349,18 @@ fn bench_extract_diagonal(session: &Session, rank: usize, dtype: DType, width: u
         }
     }
     let (median, min) = time_launches(session, &mut run);
-    report("extract_diagonal", rank, width, out_len, median, min, ok);
+    report(case, rank, width, out_len, median, min, ok);
 }
 
-fn bench_embed_diagonal_copy(session: &Session, rank: usize, dtype: DType, width: usize) {
+fn bench_embed_diagonal_copy(
+    session: &Session,
+    rank: usize,
+    dtype: DType,
+    width: usize,
+    axis_a: u32,
+    axis_b: u32,
+    case: &str,
+) {
     let function = session.function(Entry::EmbedDiagonalCopy.name());
     let (d, bulk, tail) = if rank == 2 {
         (2048i64, 1i64, Vec::new())
@@ -294,20 +371,38 @@ fn bench_embed_diagonal_copy(session: &Session, rank: usize, dtype: DType, width
         let bulk = (TARGET_ELEMS / (d * tail_len)).max(1);
         (d, bulk, tail)
     };
-    let mut in_extents = vec![d];
-    let mut out_extents = vec![d, d];
-    if rank >= 3 {
-        in_extents.push(bulk);
-        in_extents.extend_from_slice(&tail);
-        out_extents.push(bulk);
-        out_extents.extend_from_slice(&tail);
-    }
+    let swapped = axis_a == 1 && axis_b == 0;
+    let (in_extents, out_extents) = if swapped {
+        let mut in_ext = vec![bulk, d];
+        in_ext.extend_from_slice(&tail);
+        let mut out_ext = vec![d, bulk, d];
+        out_ext.extend_from_slice(&tail);
+        (in_ext, out_ext)
+    } else {
+        let mut in_ext = vec![d];
+        let mut out_ext = vec![d, d];
+        if rank >= 3 {
+            in_ext.push(bulk);
+            in_ext.extend_from_slice(&tail);
+            out_ext.push(bulk);
+            out_ext.extend_from_slice(&tail);
+        }
+        (in_ext, out_ext)
+    };
     let in_len: i64 = in_extents.iter().product();
     let out_len: i64 = out_extents.iter().product();
     let in_layout = layout(&in_extents);
     let out_layout = layout(&out_extents);
-    let launch = plan_embed_diagonal_copy(dtype, &in_layout, in_len, &out_layout, out_len, 0, 1)
-        .expect("plan_embed_diagonal_copy");
+    let launch = plan_embed_diagonal_copy(
+        dtype,
+        &in_layout,
+        in_len,
+        &out_layout,
+        out_len,
+        axis_a,
+        axis_b,
+    )
+    .expect("plan_embed_diagonal_copy");
     let host_in = values(in_len as usize, width);
     let src = upload(session, &host_in);
     let dst = upload(session, &vec![0.0f64; out_len as usize * width]);
@@ -320,8 +415,8 @@ fn bench_embed_diagonal_copy(session: &Session, rank: usize, dtype: DType, width
             Slot::i32(dtype.tag()),
             Slot::layout(&out_c),
             Slot::layout(&in_c),
-            Slot::i32(0),
-            Slot::i32(1),
+            Slot::i32(axis_a as i32),
+            Slot::i32(axis_b as i32),
             Slot::i64(in_len),
         ];
         launch_async(function, &launch, session.stream(), &mut slots);
@@ -329,32 +424,70 @@ fn bench_embed_diagonal_copy(session: &Session, rank: usize, dtype: DType, width
     run();
     pub_sync(session.stream());
     let got: Vec<f64> = download(session, &dst, out_len as usize * width);
-    let outer_len = (in_len / d) as usize;
     let d_u = d as usize;
     let mut ok = true;
-    for o in 0..outer_len {
-        for i in 0..d_u {
-            let in_flat = (i + d_u * o) * width;
-            let out_flat = (i + d_u * i + d_u * d_u * o) * width;
-            if got[out_flat..out_flat + width] != host_in[in_flat..in_flat + width] {
-                ok = false;
+    if swapped {
+        let bulk_u = bulk as usize;
+        let tail_len: usize = tail.iter().product::<i64>() as usize;
+        for t in 0..tail_len {
+            for b in 0..bulk_u {
+                let off_diag = (1 + d_u * (b + bulk_u * (d_u * t))) * width;
+                if got[off_diag..off_diag + width].iter().any(|&v| v != 0.0) {
+                    ok = false;
+                    break;
+                }
+                for i in 0..d_u {
+                    let in_flat = (b + bulk_u * (i + d_u * t)) * width;
+                    let out_flat = (i + d_u * (b + bulk_u * (i + d_u * t))) * width;
+                    if got[out_flat..out_flat + width] != host_in[in_flat..in_flat + width] {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
                 break;
             }
         }
-        let off_diag = (1 + d_u * d_u * o) * width;
-        if got[off_diag..off_diag + width].iter().any(|&v| v != 0.0) {
-            ok = false;
-        }
-        if !ok {
-            break;
+    } else {
+        let outer_len = (in_len / d) as usize;
+        for o in 0..outer_len {
+            for i in 0..d_u {
+                let in_flat = (i + d_u * o) * width;
+                let out_flat = (i + d_u * i + d_u * d_u * o) * width;
+                if got[out_flat..out_flat + width] != host_in[in_flat..in_flat + width] {
+                    ok = false;
+                    break;
+                }
+            }
+            let off_diag = (1 + d_u * d_u * o) * width;
+            if got[off_diag..off_diag + width].iter().any(|&v| v != 0.0) {
+                ok = false;
+            }
+            if !ok {
+                break;
+            }
         }
     }
     let (median, min) = time_launches(session, &mut run);
-    report("embed_diagonal_copy", rank, width, in_len, median, min, ok);
+    report(case, rank, width, in_len, median, min, ok);
 }
 
-fn bench_tril_view(session: &Session, rank: usize, dtype: DType, width: usize) {
-    let function = session.function(Entry::TrilView.name());
+#[allow(clippy::too_many_arguments)]
+fn bench_triangular_view(
+    session: &Session,
+    rank: usize,
+    dtype: DType,
+    width: usize,
+    entry: Entry,
+    k: i64,
+    keep_below: bool,
+    case: &str,
+) {
+    let function = session.function(entry.name());
     let tail = tail_extents(rank - 2, 14);
     let tail_len: i64 = tail.iter().product();
     let (rows, cols) = if rank == 2 {
@@ -375,7 +508,11 @@ fn bench_tril_view(session: &Session, rank: usize, dtype: DType, width: usize) {
     }
     let len = stride;
     let in_layout = Layout::new(&extents, &strides, 0).expect("in_layout");
-    let launch = plan_tril_view(dtype, len, &in_layout, len).expect("plan_tril_view");
+    let launch = if keep_below {
+        plan_tril_view(dtype, len, &in_layout, len).expect("plan_tril_view")
+    } else {
+        plan_triu_view(dtype, len, &in_layout, len).expect("plan_triu_view")
+    };
     let host_in = values(len as usize, width);
     let src = upload(session, &host_in);
     let dst = upload(session, &vec![f64::NAN; len as usize * width]);
@@ -386,7 +523,7 @@ fn bench_tril_view(session: &Session, rank: usize, dtype: DType, width: usize) {
             Slot::ptr(&src),
             Slot::i32(dtype.tag()),
             Slot::layout(&in_c),
-            Slot::i64(0),
+            Slot::i64(k),
             Slot::i64(len),
         ];
         launch_async(function, &launch, session.stream(), &mut slots);
@@ -401,7 +538,9 @@ fn bench_tril_view(session: &Session, rank: usize, dtype: DType, width: usize) {
         for c in 0..cols_u {
             for r in 0..rows_u {
                 let out_flat = (r + rows_u * (c + cols_u * t)) * width;
-                let expected = if c <= r {
+                let offset = c as i64 - r as i64;
+                let keep = if keep_below { offset <= k } else { offset >= k };
+                let expected = if keep {
                     let in_flat = (c + cols_u * (r + rows_u * t)) * width;
                     &host_in[in_flat..in_flat + width]
                 } else {
@@ -421,7 +560,7 @@ fn bench_tril_view(session: &Session, rank: usize, dtype: DType, width: usize) {
         }
     }
     let (median, min) = time_launches(session, &mut run);
-    report("tril_view", rank, width, len, median, min, ok);
+    report(case, rank, width, len, median, min, ok);
 }
 
 fn bench_slice(session: &Session, rank: usize, dtype: DType, width: usize) {
@@ -734,14 +873,66 @@ fn main() {
         }
         for (dtype, width) in [(DType::F64, 1usize), (DType::C64, 2usize)] {
             bench_broadcast_in_dim(&session, rank, dtype, width);
+            if rank == 1 {
+                bench_broadcast_in_dim_scalar(&session, dtype, width);
+            }
             bench_concatenate_copy(&session, rank, dtype, width);
             if rank >= 2 {
-                bench_extract_diagonal(&session, rank, dtype, width);
-                bench_embed_diagonal_copy(&session, rank, dtype, width);
-                bench_tril_view(&session, rank, dtype, width);
+                bench_extract_diagonal(&session, rank, dtype, width, 1, 0, "extract_diagonal_1_0");
+                bench_extract_diagonal(&session, rank, dtype, width, 0, 1, "extract_diagonal_0_1");
+                bench_embed_diagonal_copy(
+                    &session,
+                    rank,
+                    dtype,
+                    width,
+                    0,
+                    1,
+                    "embed_diagonal_copy_0_1",
+                );
+                if rank == 2 {
+                    bench_embed_diagonal_copy(
+                        &session,
+                        rank,
+                        dtype,
+                        width,
+                        0,
+                        0,
+                        "embed_diagonal_copy_0_0",
+                    );
+                } else {
+                    bench_embed_diagonal_copy(
+                        &session,
+                        rank,
+                        dtype,
+                        width,
+                        1,
+                        0,
+                        "embed_diagonal_copy_1_0",
+                    );
+                }
+                bench_triangular_view(
+                    &session,
+                    rank,
+                    dtype,
+                    width,
+                    Entry::TrilView,
+                    0,
+                    true,
+                    "tril_view",
+                );
+                bench_triangular_view(
+                    &session,
+                    rank,
+                    dtype,
+                    width,
+                    Entry::TriuView,
+                    1,
+                    false,
+                    "triu_view",
+                );
             } else {
                 println!(
-                    "case=extract_diagonal,embed_diagonal_copy,tril_view rank={rank} dtype={} skipped=requires_rank_ge_2",
+                    "case=extract_diagonal_1_0,extract_diagonal_0_1,embed_diagonal_copy_0_1,embed_diagonal_copy_1_0,tril_view,triu_view rank={rank} dtype={} skipped=requires_rank_ge_2",
                     dtype_label(width)
                 );
             }

@@ -410,19 +410,21 @@ __device__ __forceinline__ void broadcast_in_dim_body(void* out_ptr,
     return;
   }
   long long in_index = in_layout.offset;
-  long long rest = flat;
+  if (dims.rank > 0) {
+    long long rest = flat;
 #pragma unroll 1
-  for (int dst_axis = 0; dst_axis < out_layout.rank; ++dst_axis) {
-    const long long extent = out_layout.extents[dst_axis];
-    const long long coordinate = rest % extent;
-    rest /= extent;
+    for (int dst_axis = 0; dst_axis < out_layout.rank; ++dst_axis) {
+      const long long extent = out_layout.extents[dst_axis];
+      const long long coordinate = rest % extent;
+      rest /= extent;
 #pragma unroll 1
-    for (int src_axis = 0; src_axis < dims.rank; ++src_axis) {
-      if (dims.values[src_axis] == dst_axis) {
-        if (in_layout.extents[src_axis] != 1) {
-          in_index += coordinate * in_layout.strides[src_axis];
+      for (int src_axis = 0; src_axis < dims.rank; ++src_axis) {
+        if (dims.values[src_axis] == dst_axis) {
+          if (in_layout.extents[src_axis] != 1) {
+            in_index += coordinate * in_layout.strides[src_axis];
+          }
+          break;
         }
-        break;
       }
     }
   }

@@ -24,26 +24,6 @@
 
 namespace {
 
-// Logical coordinates of `flat` in a compact layout, axis 0 fastest. Every slot is
-// written, including the ones past `layout.rank`: `t4a_cuda_axis_value` reads the
-// whole array, and the masked zero does not make an uninitialized slot defined.
-// The axis walk is unrolled with literal metadata indices so the coordinate vector
-// and the by-value layout stay in registers / the constant bank (see the
-// metadata-access note in t4a/abi.cuh).
-__device__ __forceinline__ void t4a_cuda_compact_coordinates(long long flat,
-                                                            const t4a_cuda_layout& layout,
-                                                            long long* coordinates) {
-#pragma unroll
-  for (int axis = 0; axis < T4A_CUDA_MAX_RANK; ++axis) {
-    long long coordinate = 0;
-    if (axis < layout.rank) {
-      coordinate = flat % layout.extents[axis];
-      flat /= layout.extents[axis];
-    }
-    coordinates[axis] = coordinate;
-  }
-}
-
 // Runtime axis walks (`#pragma unroll 1`) with indexed constant-bank loads and
 // no per-axis coordinate array: unrolling over T4A_CUDA_MAX_RANK = 25 around
 // `t4a_cuda_axis_value` multiplied the unroll to MAX_RANK^2 per dtype
@@ -204,7 +184,10 @@ __device__ __forceinline__ void triangular_body(void* out_ptr,
 // the output, whose extents are the input's extents (see `plan_tril_view`), so the
 // same decode yields the row and column of the mask and the input coordinates.
 // The input is read through its layout only for a kept element; a masked element
-// stores zero and touches no input address.
+// stores zero and touches no input address. Axes 0 and 1 are decoded first so
+// masked elements exit without touching higher axes, and the batch axes walk a
+// runtime loop (`#pragma unroll 1`) with indexed constant-bank loads and no
+// per-axis coordinate array (t4a-cuda-kernels#68).
 template <typename T>
 __device__ __forceinline__ void triangular_view_body(void* out_ptr,
                                                     const void* in_ptr,
@@ -216,21 +199,27 @@ __device__ __forceinline__ void triangular_view_body(void* out_ptr,
   if (!t4a_cuda_tail_index(&flat, len)) {
     return;
   }
-  long long coordinates[T4A_CUDA_MAX_RANK];
-  t4a_cuda_compact_coordinates(flat, in_layout, coordinates);
+  const long long e0 = in_layout.extents[0];
+  const long long e1 = in_layout.extents[1];
+  const long long row = flat % e0;
+  long long rest = flat / e0;
+  const long long col = rest % e1;
+  rest /= e1;
   // Comparisons are overflow-free, as in `triangular_body`: the baseline's
   // `col - k` is undefined for extreme `k`.
-  const long long offset = coordinates[1] - coordinates[0];
+  const long long offset = col - row;
   if (keep_below ? offset > k : offset < k) {
     static_cast<T*>(out_ptr)[flat] = t4a_cuda_zero<T>();
     return;
   }
-  long long in_index = in_layout.offset;
-#pragma unroll
-  for (int axis = 0; axis < T4A_CUDA_MAX_RANK; ++axis) {
-    if (axis < in_layout.rank) {
-      in_index += coordinates[axis] * in_layout.strides[axis];
-    }
+  long long in_index =
+      in_layout.offset + row * in_layout.strides[0] + col * in_layout.strides[1];
+#pragma unroll 1
+  for (int axis = 2; axis < in_layout.rank; ++axis) {
+    const long long extent = in_layout.extents[axis];
+    const long long coordinate = rest % extent;
+    rest /= extent;
+    in_index += coordinate * in_layout.strides[axis];
   }
   static_cast<T*>(out_ptr)[flat] = static_cast<const T*>(in_ptr)[in_index];
 }

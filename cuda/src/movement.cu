@@ -388,24 +388,13 @@ __device__ __noinline__ void tiled_transpose_wide(void* dst_ptr, const void* src
 // --- Revision 10: broadcast_in_dim and concatenate_copy -------------------------
 //
 // Both entries are one thread per destination (broadcast) or source
-// (concatenate) element over a compact fast operand. The fast bodies keep the
-// unrolled literal-subscript form, so the by-value PODs stay in the constant bank;
-// the general bodies recompute each coordinate on demand and carry no per-axis
-// array.
-
-// Coordinates of a compact layout for `flat`, unrolled with literal subscripts.
-__device__ __forceinline__ void t4a_cuda_coords(long long flat, const t4a_cuda_layout& layout,
-                                                long long* coordinates) {
-#pragma unroll
-  for (int axis = 0; axis < T4A_CUDA_MAX_RANK; ++axis) {
-    long long coordinate = 0;
-    if (axis < layout.rank) {
-      coordinate = flat % layout.extents[axis];
-      flat /= layout.extents[axis];
-    }
-    coordinates[axis] = coordinate;
-  }
-}
+// (concatenate) element over a compact fast operand. Every axis walk is a
+// runtime loop (`#pragma unroll 1`) bounded by the operand's own rank, with
+// plain runtime subscripts of the by-value parameters (indexed constant-bank
+// loads) and no per-axis coordinate array: unrolling over T4A_CUDA_MAX_RANK = 25
+// around `t4a_cuda_axis_value` multiplied the unroll to MAX_RANK^2 per dtype
+// instantiation (t4a-cuda-kernels#68). The general bodies recompute each
+// coordinate on demand from device-resident geometry.
 
 // Rank-mapped broadcast: `dims.values[src_axis]` is the destination axis that
 // carries the source axis, and a source extent of one is broadcast.
@@ -420,17 +409,21 @@ __device__ __forceinline__ void broadcast_in_dim_body(void* out_ptr,
   if (!t4a_cuda_tail_index(&flat, out_len)) {
     return;
   }
-  long long out_coords[T4A_CUDA_MAX_RANK];
-  t4a_cuda_coords(flat, out_layout, out_coords);
-
   long long in_index = in_layout.offset;
-#pragma unroll
-  for (int src_axis = 0; src_axis < T4A_CUDA_MAX_RANK; ++src_axis) {
-    if (src_axis < dims.rank) {
-      const int dst_axis = static_cast<int>(t4a_cuda_axis_value(dims.values, src_axis));
-      const long long coordinate =
-          in_layout.extents[src_axis] == 1 ? 0 : t4a_cuda_axis_value(out_coords, dst_axis);
-      in_index += coordinate * in_layout.strides[src_axis];
+  long long rest = flat;
+#pragma unroll 1
+  for (int dst_axis = 0; dst_axis < out_layout.rank; ++dst_axis) {
+    const long long extent = out_layout.extents[dst_axis];
+    const long long coordinate = rest % extent;
+    rest /= extent;
+#pragma unroll 1
+    for (int src_axis = 0; src_axis < dims.rank; ++src_axis) {
+      if (dims.values[src_axis] == dst_axis) {
+        if (in_layout.extents[src_axis] != 1) {
+          in_index += coordinate * in_layout.strides[src_axis];
+        }
+        break;
+      }
     }
   }
   // The destination is compact (`require_compact` in `plan_broadcast_in_dim`).
@@ -449,18 +442,17 @@ __device__ __forceinline__ void concatenate_copy_body(void* out_ptr,
   if (!t4a_cuda_tail_index(&flat, in_len)) {
     return;
   }
-  long long in_coords[T4A_CUDA_MAX_RANK];
-  t4a_cuda_coords(flat, in_layout, in_coords);
-  const long long shifted = t4a_cuda_axis_value(in_coords, axis) + axis_offset;
-
   long long out_index = out_layout.offset;
-#pragma unroll
-  for (int dst_axis = 0; dst_axis < T4A_CUDA_MAX_RANK; ++dst_axis) {
-    if (dst_axis < out_layout.rank) {
-      const long long coordinate =
-          dst_axis == axis ? shifted : t4a_cuda_axis_value(in_coords, dst_axis);
-      out_index += coordinate * out_layout.strides[dst_axis];
+  long long rest = flat;
+#pragma unroll 1
+  for (int dst_axis = 0; dst_axis < out_layout.rank; ++dst_axis) {
+    const long long extent = in_layout.extents[dst_axis];
+    long long coordinate = rest % extent;
+    rest /= extent;
+    if (dst_axis == axis) {
+      coordinate += axis_offset;
     }
+    out_index += coordinate * out_layout.strides[dst_axis];
   }
   // The source is compact (`require_compact` in `plan_concatenate_copy`).
   static_cast<T*>(out_ptr)[out_index] = static_cast<const T*>(in_ptr)[flat];

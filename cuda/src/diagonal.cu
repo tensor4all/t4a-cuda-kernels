@@ -44,6 +44,10 @@ __device__ __forceinline__ void t4a_cuda_compact_coordinates(long long flat,
   }
 }
 
+// Runtime axis walks (`#pragma unroll 1`) with indexed constant-bank loads and
+// no per-axis coordinate array: unrolling over T4A_CUDA_MAX_RANK = 25 around
+// `t4a_cuda_axis_value` multiplied the unroll to MAX_RANK^2 per dtype
+// instantiation (t4a-cuda-kernels#68).
 template <typename T>
 __device__ __forceinline__ void extract_diagonal_body(void* out_ptr,
                                                       const void* in_ptr,
@@ -56,28 +60,20 @@ __device__ __forceinline__ void extract_diagonal_body(void* out_ptr,
   if (!t4a_cuda_tail_index(&flat, len)) {
     return;
   }
-  long long out_coords[T4A_CUDA_MAX_RANK];
-  t4a_cuda_compact_coordinates(flat, out_layout, out_coords);
-
   const int diag_axis = axis_a - (axis_b < axis_a ? 1 : 0);
-  const long long diagonal = t4a_cuda_axis_value(out_coords, diag_axis);
-
   long long in_index = in_layout.offset;
-  int out_axis = 0;
-#pragma unroll
-  for (int axis = 0; axis < T4A_CUDA_MAX_RANK; ++axis) {
-    if (axis < in_layout.rank) {
-      long long coordinate;
-      if (axis == axis_a || axis == axis_b) {
-        coordinate = diagonal;
-      } else {
-        if (out_axis == diag_axis) {
-          ++out_axis;
-        }
-        coordinate = t4a_cuda_axis_value(out_coords, out_axis);
-        ++out_axis;
-      }
-      in_index += coordinate * in_layout.strides[axis];
+  long long rest = flat;
+#pragma unroll 1
+  for (int out_axis = 0; out_axis < out_layout.rank; ++out_axis) {
+    const long long extent = out_layout.extents[out_axis];
+    const long long coordinate = rest % extent;
+    rest /= extent;
+    if (out_axis == diag_axis) {
+      in_index += coordinate * in_layout.strides[axis_a];
+      in_index += coordinate * in_layout.strides[axis_b];
+    } else {
+      const int in_axis = out_axis + (out_axis >= axis_b ? 1 : 0);
+      in_index += coordinate * in_layout.strides[in_axis];
     }
   }
   // The destination is compact (`require_compact` in `plan_extract_diagonal`).
@@ -96,22 +92,17 @@ __device__ __forceinline__ void embed_diagonal_copy_body(void* out_ptr,
   if (!t4a_cuda_tail_index(&flat, len)) {
     return;
   }
-  long long in_coords[T4A_CUDA_MAX_RANK];
-  t4a_cuda_compact_coordinates(flat, in_layout, in_coords);
-  const long long diagonal = t4a_cuda_axis_value(in_coords, axis_a);
-
   long long out_index = out_layout.offset;
-  int in_axis = 0;
-#pragma unroll
-  for (int out_axis = 0; out_axis < T4A_CUDA_MAX_RANK; ++out_axis) {
-    if (out_axis < out_layout.rank) {
-      const bool inserted = out_axis == axis_b;
-      const long long coordinate =
-          inserted ? diagonal : t4a_cuda_axis_value(in_coords, in_axis);
-      if (!inserted) {
-        ++in_axis;
-      }
-      out_index += coordinate * out_layout.strides[out_axis];
+  long long rest = flat;
+#pragma unroll 1
+  for (int in_axis = 0; in_axis < in_layout.rank; ++in_axis) {
+    const long long extent = in_layout.extents[in_axis];
+    const long long coordinate = rest % extent;
+    rest /= extent;
+    const int out_axis = in_axis + (in_axis >= axis_b ? 1 : 0);
+    out_index += coordinate * out_layout.strides[out_axis];
+    if (in_axis == axis_a) {
+      out_index += coordinate * out_layout.strides[axis_b];
     }
   }
   // The source is compact (`require_compact` in `plan_embed_diagonal_copy`).

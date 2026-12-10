@@ -424,13 +424,24 @@ static_assert(alignof(t4a_cuda_c64) == 8, "t4a_cuda_c64 ABI alignment");
 //   3. an if-select chain over a frame array, which the backend re-recognises as a
 //      dynamic subscript -- for reads and writes.
 //
-// Rank is a classified compile-time loop bound (design
-// cubecl-performance-parity.md §1), so axis walks that touch a coordinate vector
-// are expanded over T4A_CUDA_MAX_RANK with literal indices, and the genuinely
-// runtime axes (a dimension map, a plan entry) are resolved with
-// `t4a_cuda_axis_value` / `t4a_cuda_axis_add` instead of a subscript. Both
-// expansion forms were measured; see
-// docs/worklogs/2026-10-21-local-memory-kernels.md.
+// Historically (at `T4A_CUDA_MAX_RANK == 8`, see
+// docs/worklogs/2026-10-21-local-memory-kernels.md), rank was treated as a
+// classified compile-time loop bound (design cubecl-performance-parity.md §1),
+// expanding axis walks that touched a coordinate vector over `T4A_CUDA_MAX_RANK`
+// with literal indices and resolving runtime axes with `t4a_cuda_axis_value` /
+// `t4a_cuda_axis_add`. With `T4A_CUDA_MAX_RANK == 25`, expanding fixed-array
+// loops over `T4A_CUDA_MAX_RANK` (and nesting `t4a_cuda_axis_value` inside them)
+// scaled NVRTC compile time and cubin size with `T4A_CUDA_MAX_RANK` /
+// `T4A_CUDA_MAX_RANK^2` per dtype instantiation (`tenferro-rs#3021` /
+// `t4a-cuda-kernels#66` for `gather_scatter.cu`, and the `#68` measurement for
+// the `movement.cu`, `diagonal.cu` and `window.cu` fixed-array bodies). That
+// measurement reversed the rule for those fixed-array bodies: they drop
+// thread-local coordinate arrays and walk the operand's runtime rank with
+// `#pragma unroll 1` and direct runtime subscripts on `const&` by-value
+// parameters (indexed constant-bank loads). The three stack-demotion shapes
+// above still apply to any thread-local coordinate array or escaped pointer
+// parameter, and `t4a_cuda_decode` / `t4a_cuda_axis_value` / `t4a_cuda_axis_add`
+// remain documented and intact below for their remaining callers.
 
 // Address of logical element `flat` in a layout. The axis walk is a compact loop
 // whose subscript the compiler lowers to an indexed constant-bank load, which

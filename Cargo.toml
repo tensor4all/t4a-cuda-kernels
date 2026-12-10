@@ -182,3 +182,10 @@ required-features = ["gpu-tests"]
 name = "bench_gather_scatter_rank"
 path = "examples/bench_gather_scatter_rank.rs"
 required-features = ["gpu-tests"]
+
+# Rank sweep (1..25, f64/c64) of the fixed-array movement, diagonal and window
+# entries changed for t4a-cuda-kernels#68. Needs a GPU.
+[[example]]
+name = "bench_movement_68_rank"
+path = "examples/bench_movement_68_rank.rs"
+required-features = ["gpu-tests"]

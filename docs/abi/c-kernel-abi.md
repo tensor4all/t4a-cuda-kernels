@@ -1199,8 +1199,8 @@ contract](../design/cubecl-performance-parity.md) §1:
 | `dtype` | Compiled | yes | `DType`, `(dst_dtype, src_dtype)`, `(dtype, index_dtype)`, `FusionPlan::dtype` | Selects typed kernel/template instantiation and enters the artifact key. |
 | `rank_class` | Compiled | yes | `RankVariant::Fast` (`rank <= MAX_RANK`) vs `RankVariant::General` (`_any` twin) | Host selects fast vs `_any` symbol; enters the artifact key. |
 | `axis_map` | Compiled | yes | `Permutation`, `BroadcastDims`, `Gather`/`Scatter` dimension maps (excluding `slice_sizes`), `DiagonalAxes`, `ReduceAxis`, `TileAxes`, `ConcatAxis`, `StaticSliceSteps` | Structural axis mapping enters the artifact key; concrete extents, tensor strides and starts stay runtime. |
-| `algorithm_config` | Compiled | yes | `TransposeConfig`, `IndexWidth` (32/64-bit), `ReduceOp`/`ReduceStrategy`, `UnaryOp`, `BinaryOp`/`ScalarSide`, `CompareOp`, `StridedOp`, `StridedBinaryOp`, `SoftmaxFlags`/`NormFlags` + `RowSchedule`, `FusionPlan` op graph | Selects compiled algorithm/mode variant and enters the artifact key; split chunk counts stay runtime. |
-| `unrolled_small_rank_layout` | Compiled | yes | `SmallRankLayout::{None, ByValueFixedCap, UnrolledRank(r <= MAX_RANK), DeviceDynamicRank}` | Classifies fixed-capacity by-value POD / validated small-rank unroll policy vs device `_any` transport; never bakes concrete extents/strides/offsets (WebGPU/Metal `*_comptime_layout_kernel` twins are excluded). |
+| `algorithm_config` | Compiled | yes | `TransposeConfig`, `ReduceOp`/`ReduceStrategy`, `UnaryOp`, `BinaryOp`/`ScalarSide`, `CompareOp`, `StridedOp`, `StridedBinaryOp`, `SoftmaxFlags`/`NormFlags`, `FusionPlan` op graph | Selects compiled algorithm/mode variant and enters the artifact key; split chunk counts stay runtime, and so do the 32/64-bit index width (`IndexWidth`) and the contiguous/tiled `RowSchedule`, which the symbol derives from runtime sizes at launch (see below). |
+| `unrolled_small_rank_layout` | Compiled | yes | `SmallRankLayout::{None, ByValueFixedCap, DeviceDynamicRank}` | Classifies fixed-capacity by-value POD vs device `_any` transport; the concrete rank stays a runtime POD field, and extents/strides/offsets are never baked (WebGPU/Metal `*_comptime_layout_kernel` twins are excluded). |
 | `size` | Runtime | no | `Layout::extents`, `len`, `out_len`, `in_len`, `dst_fast_extent`, `src_fast_extent`, `batches`, `rows`, `cols`, `inner`/`axis_len`/`outer`, `chunks`/`chunk_len`, `row_chunks`/`chunk_rows`, `GatherPlan::slice_sizes` | Runtime launch argument only; launch geometry and workspace are recomputed separately. |
 | `stride` | Runtime | no | `Layout::strides` (signed and broadcast 0), `batch_stride`, validation `stride`, `CMaskMap` strides | Runtime launch argument only; carried by value in PODs or device geometry in `_any`. |
 | `offset` | Runtime | no | `Layout::offset`, `src_offset`, slice starts, dynamic starts, pad `edge_low`/`edge_high`/`interior`, `axis_offset`, diagonal `k` | Runtime launch argument only; never enters emitted constants or artifact keys. |
@@ -1241,8 +1241,14 @@ both cache granularities:
   keys a generated `t4a_fused_elementwise` source on `ABI_REVISION`, entry name,
   dtype, input/output counts, full self-contained source and compiler identity.
 
-The reduction split policy, the reduction order and the shuffle topology stay
-runtime values; none of them is a compiled variant. The two index-width variants
+Rank stays a runtime argument in every entry (the layout POD carries it), and so
+do the reduction split policy, the reduction order and the shuffle topology; none
+of them is a compiled variant. The index width and the row schedule are not
+compiled variants either: each is chosen by a launch-uniform branch on runtime
+sizes inside one symbol (`t4a_cuda_decode_fits_narrow(len)` and the
+`t4a_cuda_tiled_transpose` guard in `movement.cu`, the `inner == 1` branch in
+`softmax.cu` and `norm.cu`), so a `KernelSpecialization` carries neither and calls
+on both sides of the line share one key. The two index-width variants
 change no result: they replace a 64-bit quotient by a 32-bit one over a proved
 range and keep the same 64-bit address arithmetic, so the element index, and with
 it every value, is identical.

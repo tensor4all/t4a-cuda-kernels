@@ -22,11 +22,17 @@ use core::fmt;
 
 pub mod fusion;
 pub mod metal;
+pub mod specialization;
 
 pub use fusion::{
     artifact_key, emit_fusion, plan_fused, ArtifactKey, EmittedFusion, FusionInstruction,
     FusionManifest, FusionOp, FusionOperand, FusionPlan, FUSION_ENTRY, MAX_FUSION_INSTRUCTIONS,
     MAX_FUSION_PARAMETER_BYTES,
+};
+pub use specialization::{
+    entry_classification, module_artifact_key, specialization_artifact_key, AlgorithmConfig,
+    AxisMap, CompiledParameter, EntryClassification, IndexWidth, KernelSpecialization,
+    ParameterBoundary, ParameterRecord, RuntimeParameter, SmallRankLayout, PARAMETER_TABLE,
 };
 
 /// The kernel sources a consumer compiles with NVRTC.
@@ -469,7 +475,7 @@ impl Layout {
 }
 
 /// Tile configuration of [`Entry::TiledTranspose`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TransposeConfig {
     tile: u32,
     block_rows: u32,
@@ -536,7 +542,7 @@ impl TransposeConfig {
 }
 
 /// Kernel entry point and its supported dtypes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Entry {
     FillZero,
     FillZeroView,
@@ -901,10 +907,12 @@ impl Entry {
 /// Every entry that walks a runtime rank has a fast symbol (rank at most
 /// [`MAX_RANK`], the revision 1-8 implementation) and a general symbol whose name
 /// ends in `_any` (general path, geometry in device memory). The variant is chosen
-/// from every participating rank and map length, never from the host storage type,
-/// and the consumer's artifact or prepared-plan key must include the symbol name so
-/// the two cannot share a cached module.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// from every participating rank and map length, never from the host storage type.
+/// Both symbols are exported by the same translation unit and may share its
+/// compiled module ([`module_artifact_key`]), while [`specialization_artifact_key`]
+/// includes both the symbol name and [`RankVariant`] so the two cannot share a
+/// prepared specialization binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RankVariant {
     /// The fast symbol; every participating rank is at most [`MAX_RANK`].
     Fast,
@@ -1872,7 +1880,7 @@ const fn same_dtype(lhs: DType, rhs: DType) -> bool {
 }
 
 /// Unary operation tag of [`Entry::Unary`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UnaryOp {
     Neg,
     Exp,
@@ -1945,7 +1953,7 @@ impl UnaryOp {
 }
 
 /// Which operand of a binary entry holds the single element.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScalarSide {
     Both,
     Left,
@@ -1963,7 +1971,7 @@ impl ScalarSide {
 }
 
 /// Binary operation tag of [`Entry::Binary`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BinaryOp {
     Max,
     Min,
@@ -2047,7 +2055,7 @@ impl BinaryOp {
 }
 
 /// Comparison tag of [`Entry::Compare`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompareOp {
     Eq,
     Lt,
@@ -2069,7 +2077,7 @@ impl CompareOp {
 }
 
 /// Operation tag of [`Entry::CombinedStrided`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StridedOp {
     /// `out = a * b`, the baseline broadcast multiply.
     Mul,
@@ -2185,7 +2193,7 @@ pub fn plan_combined_strided<'a>(
 /// `*Checked` integer forms mirror the [`BinaryOp`] tag of the same name with
 /// [`ScalarSide::Both`]. The checked forms report a rejected element through the
 /// sticky status word exactly like [`Entry::Binary`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StridedBinaryOp {
     Add,
     Sub,
@@ -2390,7 +2398,7 @@ pub const TILED_MIN_EXTENT: i64 = 16;
 /// stride along `x` is not -1, 0 or 1 is *staged*: the block reads its tile with
 /// the lanes along `y` into shared memory first, so a transposed operand is read
 /// coalesced along its own unit-stride axis.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TileAxes {
     pub x: u32,
     pub y: u32,
@@ -3551,7 +3559,7 @@ const COMBINE_TARGET_FOLDS_PER_LANE: i64 = 8;
 
 /// Reduction operation carried by [`Entry::Reduce`] and
 /// [`Entry::ReducePartials`], as a runtime tag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReduceOp {
     Sum,
     Prod,
@@ -3610,7 +3618,7 @@ impl ReduceOp {
 }
 
 /// Reduction strategy carried as a runtime tag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReduceStrategy {
     /// One thread per output; only allowed for a bounded axis.
     Unit,
@@ -4814,7 +4822,7 @@ pub const ROW_MAX_BLOCK: u32 = 256;
 pub const ROW_SPLIT_MAX_ROWS: i64 = 64;
 
 /// Execution schedule selected by [`RowShape::inner`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RowSchedule {
     /// `inner == 1`: rows are contiguous; one block cooperates across `axis_len`.
     Contiguous,
@@ -4890,7 +4898,7 @@ impl RowShape {
 }
 
 /// Operation flags of the softmax row-family entries (`t4a_cuda_softmax_flags`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SoftmaxFlags {
     /// Compute `log_softmax` rather than `softmax` (`T4A_CUDA_SOFTMAX_LOG`).
     pub log: bool,
@@ -4911,7 +4919,7 @@ impl SoftmaxFlags {
 }
 
 /// Operation flags of the normalization row-family entries (`t4a_cuda_norm_flags`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct NormFlags {
     /// Center by the row mean (`layer_norm`) when true, else `rms_norm`
     /// (`T4A_CUDA_NORM_CENTER`).

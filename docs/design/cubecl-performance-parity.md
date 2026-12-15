@@ -98,11 +98,12 @@ Keep default IEEE behavior. Do not obtain speedups by enabling broad fast math o
 ### Structural and numerical checks
 
 - [x] Each compiled/template parameter has a classification; extents/strides and the other runtime values above never enter emitted constants or compilation keys.
+  *Static and specialized entries:* `src/specialization.rs` (`PARAMETER_TABLE`, `entry_classification`, `KernelSpecialization`, `specialization_artifact_key`, `module_artifact_key`) classifies all five compiled parameter classes (`dtype`, `rank_class`, `axis_map`, `algorithm_config`, `unrolled_small_rank_layout`) apart from the four runtime classes (`size`, `stride`, `offset`, `scalar`), and `tests/specialization.rs` pins artifact reuse across shapes/strides/offsets/scalars, key invalidation on every compiled attribute, signature sync across all 78 entries, and exclusion of `*_comptime_layout_kernel`.
   *Fused path:* `docs/design/slice-fusion-emitter.md` §4 states the classification (dtype,
   op set, arity and output count are compile-time; the element count, every address and
   the launch geometry are runtime), and `tests/fusion.rs` pins it — the emitted source
   takes only the buffer pointers and `len`, and the artifact key carries no runtime
-  value. The per-operation entries have no compilation step at all.
+  value.
 - [x] At least four distinct layouts per fixed specialization vary extents, strides, offsets and relevant starts/padding/window/concatenation values, with reference-checked outputs and unchanged compilation counts.
   *Extents:* `tests/gpu_fusion.rs` runs one artifact over four extents with reference-checked
   outputs and exactly one NVRTC compile. *Strides/offsets:* the fused path accepts identity

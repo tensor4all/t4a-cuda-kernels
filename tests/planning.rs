@@ -333,7 +333,9 @@ fn entry_names_are_unique_and_exported_by_the_sources() {
         include_str!("../cuda/src/convert.cu"),
         include_str!("../cuda/src/elementwise.cu"),
         include_str!("../cuda/src/linalg_aux.cu"),
-        include_str!("../cuda/src/rrqr.cu")
+        include_str!("../cuda/src/rrqr.cu"),
+        include_str!("../cuda/src/softmax.cu"),
+        include_str!("../cuda/src/norm.cu")
     );
     // A declaration may carry a `__launch_bounds__` register cap between the
     // return type and the entry name (`t4a_cuda_tiled_transpose` does, to keep its
@@ -3113,6 +3115,20 @@ fn every_pinned_tenferro_cuda_kernel_resolves_to_an_entry() {
         "t4a_cuda_strided_select",
         "t4a_cuda_tiled_unary",
         "t4a_cuda_tiled_binary",
+        "t4a_cuda_softmax_forward",
+        "t4a_cuda_softmax_forward_partials",
+        "t4a_cuda_softmax_forward_combine",
+        "t4a_cuda_softmax_vjp",
+        "t4a_cuda_softmax_vjp_partials",
+        "t4a_cuda_softmax_vjp_combine",
+        "t4a_cuda_norm_forward",
+        "t4a_cuda_norm_forward_partials",
+        "t4a_cuda_norm_forward_combine",
+        "t4a_cuda_norm_vjp_input",
+        "t4a_cuda_norm_vjp_input_partials",
+        "t4a_cuda_norm_vjp_input_combine",
+        "t4a_cuda_norm_vjp_params_partials",
+        "t4a_cuda_norm_vjp_params_combine",
     ];
     for entry in Entry::ALL {
         let name = entry.name();
@@ -4450,7 +4466,7 @@ fn revision_16_tiled_elementwise_planners() {
 #[test]
 fn the_rank_cap_is_25_and_the_mirror_is_416_bytes() {
     assert_eq!(MAX_RANK, 25);
-    assert_eq!(ABI_REVISION, 17);
+    assert_eq!(ABI_REVISION, 18);
     assert_eq!(std::mem::size_of::<CLayout>(), 16 + 2 * 8 * 25);
     // Largest by-value kernel parameter block across all `__global__` entries is
     // `t4a_cuda_gather` (cuda/src/gather_scatter.cu:454): three 64-bit pointers,
@@ -4500,5 +4516,374 @@ fn rank_26_is_refused_and_the_message_names_the_cap() {
     assert_eq!(
         RankVariant::select(&[at_cap.as_ref()], &[]),
         RankVariant::Fast
+    );
+}
+
+// --- ABI revision 18: softmax and normalization row families -----------------
+
+use t4a_cuda_kernels::{
+    plan_norm_forward, plan_norm_forward_split, plan_norm_vjp_input, plan_norm_vjp_input_split,
+    plan_norm_vjp_params, plan_softmax_forward, plan_softmax_forward_split, plan_softmax_vjp,
+    plan_softmax_vjp_split, select_row_split, CMaskMap, NormFlags, RowSchedule, RowShape, RowSplit,
+    SoftmaxFlags, NORM_PARAM_ROW_CHUNK, ROW_CHUNK, ROW_MAX_BLOCK, ROW_SHARED_BUDGET,
+    ROW_SPLIT_MAX_ROWS,
+};
+
+#[test]
+fn revision_18_entries_and_abi_constants_match_header() {
+    assert_eq!(ABI_REVISION, 18);
+    assert_eq!(Entry::ALL.len(), 78);
+    assert_eq!(std::mem::size_of::<CMaskMap>(), 40);
+    assert_eq!(std::mem::align_of::<CMaskMap>(), 8);
+    assert_eq!(ROW_SHARED_BUDGET, 32 * 1024);
+
+    let header = include_str!("../cuda/include/t4a/abi.cuh");
+    assert!(header.contains("#define T4A_CUDA_ROW_SHARED_BUDGET (32 * 1024)"));
+    assert!(header.contains("T4A_CUDA_SOFTMAX_LOG = 1 << 0"));
+    assert!(header.contains("T4A_CUDA_SOFTMAX_MASKED = 1 << 1"));
+    assert!(header.contains("T4A_CUDA_SOFTMAX_MASK_DY = 1 << 2"));
+    assert!(header.contains("T4A_CUDA_NORM_CENTER = 1 << 0"));
+    assert!(header.contains("T4A_CUDA_NORM_HAS_WEIGHT = 1 << 1"));
+    assert!(header.contains("T4A_CUDA_NORM_HAS_BIAS = 1 << 2"));
+    assert!(header.contains("T4A_CUDA_NORM_EMIT_STATS = 1 << 3"));
+
+    assert_eq!(SoftmaxFlags::default().bits(), 0);
+    assert_eq!(
+        SoftmaxFlags {
+            log: true,
+            masked: true,
+            mask_dy: true,
+        }
+        .bits(),
+        0b111
+    );
+    assert_eq!(NormFlags::default().bits(), 0);
+    assert_eq!(
+        NormFlags {
+            center: true,
+            has_weight: true,
+            has_bias: true,
+            emit_stats: true,
+        }
+        .bits(),
+        0b1111
+    );
+
+    let map = CMaskMap::linear(1, 4, 32);
+    assert_eq!(map.inner_stride, 1);
+    assert_eq!(map.axis_stride, 4);
+    assert_eq!(map.outer_stride, 32);
+    assert!(map.inner_table.is_null());
+    assert!(map.outer_table.is_null());
+
+    let softmax_entries = [
+        (Entry::SoftmaxForward, "t4a_cuda_softmax_forward"),
+        (
+            Entry::SoftmaxForwardPartials,
+            "t4a_cuda_softmax_forward_partials",
+        ),
+        (
+            Entry::SoftmaxForwardCombine,
+            "t4a_cuda_softmax_forward_combine",
+        ),
+        (Entry::SoftmaxVjp, "t4a_cuda_softmax_vjp"),
+        (Entry::SoftmaxVjpPartials, "t4a_cuda_softmax_vjp_partials"),
+        (Entry::SoftmaxVjpCombine, "t4a_cuda_softmax_vjp_combine"),
+    ];
+    for (entry, name) in softmax_entries {
+        assert_eq!(entry.name(), name);
+        assert!(Entry::ALL.contains(&entry));
+        assert!(!entry.is_elementwise());
+        assert!(entry.general().is_none());
+        assert_eq!(entry.supported_dtypes(), &[DType::F32, DType::F64]);
+        assert_eq!(
+            t4a_cuda_kernels::source::module_of(entry).unwrap().name,
+            "softmax"
+        );
+    }
+
+    let norm_entries = [
+        (Entry::NormForward, "t4a_cuda_norm_forward"),
+        (Entry::NormForwardPartials, "t4a_cuda_norm_forward_partials"),
+        (Entry::NormForwardCombine, "t4a_cuda_norm_forward_combine"),
+        (Entry::NormVjpInput, "t4a_cuda_norm_vjp_input"),
+        (
+            Entry::NormVjpInputPartials,
+            "t4a_cuda_norm_vjp_input_partials",
+        ),
+        (
+            Entry::NormVjpInputCombine,
+            "t4a_cuda_norm_vjp_input_combine",
+        ),
+        (
+            Entry::NormVjpParamsPartials,
+            "t4a_cuda_norm_vjp_params_partials",
+        ),
+        (
+            Entry::NormVjpParamsCombine,
+            "t4a_cuda_norm_vjp_params_combine",
+        ),
+    ];
+    for (entry, name) in norm_entries {
+        assert_eq!(entry.name(), name);
+        assert!(Entry::ALL.contains(&entry));
+        assert!(!entry.is_elementwise());
+        assert!(entry.general().is_none());
+        assert_eq!(entry.supported_dtypes(), &[DType::F32, DType::F64]);
+        assert_eq!(
+            t4a_cuda_kernels::source::module_of(entry).unwrap().name,
+            "norm"
+        );
+    }
+}
+
+#[test]
+fn revision_18_softmax_planners() {
+    // Contiguous short row stages in shared memory (`axis_len * size <= 32 KiB`).
+    let short_shape = RowShape::new(1, 1024, 64).unwrap();
+    assert_eq!(short_shape.schedule(), RowSchedule::Contiguous);
+    assert_eq!(short_shape.rows().unwrap(), 64);
+    assert_eq!(short_shape.element_count().unwrap(), 65_536);
+
+    let flags = SoftmaxFlags {
+        log: true,
+        masked: true,
+        mask_dy: false,
+    };
+    let launch = plan_softmax_forward(DType::F64, flags, short_shape).unwrap();
+    assert_eq!(launch.grid, [64, 1, 1]);
+    assert_eq!(launch.block, [ROW_MAX_BLOCK, 1, 1]);
+    assert_eq!(launch.shared_bytes, 1024 * 8);
+    assert_eq!(launch.variant, RankVariant::Fast);
+
+    // Block width scales down for short axes so small rows don't idle 8 warps.
+    let tiny = RowShape::new(1, 17, 5).unwrap();
+    let launch = plan_softmax_forward(DType::F32, SoftmaxFlags::default(), tiny).unwrap();
+    assert_eq!(launch.block, [32, 1, 1]);
+    assert_eq!(launch.shared_bytes, 17 * 4);
+
+    // Long contiguous row exceeds 32 KiB budget -> zero dynamic shared memory.
+    let long_shape = RowShape::new(1, 16_384, 4).unwrap();
+    let launch = plan_softmax_forward(DType::F32, SoftmaxFlags::default(), long_shape).unwrap();
+    assert_eq!(launch.grid, [4, 1, 1]);
+    assert_eq!(launch.block, [ROW_MAX_BLOCK, 1, 1]);
+    assert_eq!(launch.shared_bytes, 0);
+
+    // Tiled schedule (`inner > 1`): coalesced along `inner`, zero shared memory.
+    let tiled_shape = RowShape::new(513, 128, 7).unwrap();
+    assert_eq!(tiled_shape.schedule(), RowSchedule::Tiled);
+    let launch = plan_softmax_forward(DType::F64, flags, tiled_shape).unwrap();
+    assert_eq!(launch.grid, [3 * 7, 1, 1]);
+    assert_eq!(launch.block, [FLAT_BLOCK, 1, 1]);
+    assert_eq!(launch.shared_bytes, 0);
+
+    // VJP shared memory stages both `y` and `dy` (`2 * axis_len * size <= 32 KiB`).
+    let vjp_flags = SoftmaxFlags {
+        log: false,
+        masked: true,
+        mask_dy: true,
+    };
+    let launch =
+        plan_softmax_vjp(DType::F64, vjp_flags, RowShape::new(1, 2048, 8).unwrap()).unwrap();
+    assert_eq!(launch.shared_bytes, 2 * 2048 * 8);
+    let launch =
+        plan_softmax_vjp(DType::F64, vjp_flags, RowShape::new(1, 2049, 8).unwrap()).unwrap();
+    assert_eq!(launch.shared_bytes, 0);
+
+    // Split long-row forward & VJP.
+    let split_shape = RowShape::new(1, ROW_CHUNK * 3 + 5, 2).unwrap();
+    assert_eq!(
+        select_row_split(split_shape),
+        Some(RowSplit {
+            chunks: 4,
+            chunk_len: ROW_CHUNK,
+        })
+    );
+    assert_eq!(
+        select_row_split(RowShape::new(1, ROW_CHUNK * 3, ROW_SPLIT_MAX_ROWS).unwrap()),
+        None
+    );
+    assert_eq!(select_row_split(tiled_shape), None);
+
+    let fwd_split = plan_softmax_forward_split(DType::F64, flags, split_shape, ROW_CHUNK).unwrap();
+    assert_eq!(fwd_split.split.chunks, 4);
+    assert_eq!(fwd_split.partials_elements, 2 * 4 * 2);
+    assert_eq!(fwd_split.partials.grid, [8, 1, 1]);
+    assert_eq!(fwd_split.combine.grid, [8, 1, 1]);
+    assert_eq!(fwd_split.partials.shared_bytes, 0);
+
+    let vjp_split = plan_softmax_vjp_split(DType::F32, vjp_flags, split_shape, ROW_CHUNK).unwrap();
+    assert_eq!(vjp_split.split.chunks, 4);
+    assert_eq!(vjp_split.partials_elements, 2 * 4);
+    assert_eq!(vjp_split.partials.grid, [8, 1, 1]);
+
+    // Empty shapes produce empty launches.
+    let empty = RowShape::new(1, 0, 10).unwrap();
+    assert!(
+        plan_softmax_forward(DType::F32, SoftmaxFlags::default(), empty)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        plan_softmax_forward_split(DType::F32, SoftmaxFlags::default(), empty, ROW_CHUNK)
+            .unwrap()
+            .partials
+            .is_empty()
+    );
+
+    // Refusals.
+    assert_eq!(
+        plan_softmax_forward(DType::C32, SoftmaxFlags::default(), short_shape),
+        Err(Error::UnsupportedDType)
+    );
+    assert_eq!(
+        plan_softmax_forward(DType::F32, vjp_flags, short_shape),
+        Err(Error::UnsupportedOp)
+    );
+    assert_eq!(
+        plan_softmax_vjp(
+            DType::F32,
+            SoftmaxFlags {
+                log: false,
+                masked: false,
+                mask_dy: true,
+            },
+            short_shape,
+        ),
+        Err(Error::UnsupportedOp)
+    );
+    assert_eq!(
+        plan_softmax_forward_split(DType::F32, SoftmaxFlags::default(), tiled_shape, 32),
+        Err(Error::StrategyMismatch)
+    );
+    assert_eq!(
+        plan_softmax_forward_split(DType::F32, SoftmaxFlags::default(), short_shape, 1024),
+        Err(Error::InvalidSplit)
+    );
+    assert_eq!(
+        plan_softmax_forward_split(DType::F32, SoftmaxFlags::default(), short_shape, 0),
+        Err(Error::InvalidSplit)
+    );
+    assert_eq!(RowShape::new(-1, 4, 2), Err(Error::NegativeExtent));
+    assert_eq!(RowShape::new(i64::MAX, 2, 1), Err(Error::Overflow));
+}
+
+#[test]
+fn revision_18_norm_planners() {
+    let shape = RowShape::new(1, 512, 32).unwrap();
+    let ln_flags = NormFlags {
+        center: true,
+        has_weight: true,
+        has_bias: true,
+        emit_stats: true,
+    };
+    let launch = plan_norm_forward(DType::F64, ln_flags, shape).unwrap();
+    assert_eq!(launch.grid, [32, 1, 1]);
+    assert_eq!(launch.block, [ROW_MAX_BLOCK, 1, 1]);
+    assert_eq!(launch.shared_bytes, 512 * 8);
+
+    // RMSNorm with bias (`center: false, has_bias: true`) is accepted.
+    let rms_flags = NormFlags {
+        center: false,
+        has_weight: true,
+        has_bias: true,
+        emit_stats: false,
+    };
+    let tiled = RowShape::new(300, 64, 5).unwrap();
+    let launch = plan_norm_forward(DType::F32, rms_flags, tiled).unwrap();
+    assert_eq!(launch.grid, [2 * 5, 1, 1]);
+    assert_eq!(launch.block, [FLAT_BLOCK, 1, 1]);
+    assert_eq!(launch.shared_bytes, 0);
+
+    // Input VJP accepts `emit_stats: false` and stages `xhat` + `g` for short rows.
+    let vjp_flags = NormFlags {
+        center: true,
+        has_weight: true,
+        has_bias: true,
+        emit_stats: false,
+    };
+    let launch = plan_norm_vjp_input(DType::F32, vjp_flags, shape).unwrap();
+    assert_eq!(launch.shared_bytes, 2 * 512 * 4);
+
+    // Split long-row forward and input VJP.
+    let long_shape = RowShape::new(1, ROW_CHUNK * 2 + 1, 3).unwrap();
+    let fwd_split = plan_norm_forward_split(DType::F64, ln_flags, long_shape, ROW_CHUNK).unwrap();
+    assert_eq!(fwd_split.split.chunks, 3);
+    assert_eq!(fwd_split.partials_elements, 3 * 3 * 2);
+    assert_eq!(fwd_split.partials.grid, [9, 1, 1]);
+
+    let vjp_split =
+        plan_norm_vjp_input_split(DType::F64, vjp_flags, long_shape, ROW_CHUNK).unwrap();
+    assert_eq!(vjp_split.split.chunks, 3);
+    assert_eq!(vjp_split.partials_elements, 3 * 3 * 2);
+
+    // Parameter VJP: single-chunk skips combine; multi-chunk plans combine.
+    let small_rows = RowShape::new(1, 512, 64).unwrap();
+    let single =
+        plan_norm_vjp_params(DType::F64, vjp_flags, small_rows, NORM_PARAM_ROW_CHUNK).unwrap();
+    assert_eq!(single.split.chunks, 1);
+    assert_eq!(single.partials_elements, 512);
+    assert_eq!(single.partials.grid, [2, 1, 1]);
+    assert!(single.combine.is_none());
+
+    let many_rows = RowShape::new(1, 512, 300).unwrap();
+    let multi =
+        plan_norm_vjp_params(DType::F64, vjp_flags, many_rows, NORM_PARAM_ROW_CHUNK).unwrap();
+    assert_eq!(multi.split.chunks, 3);
+    assert_eq!(multi.partials_elements, 3 * 512);
+    assert_eq!(multi.partials.grid, [2 * 3, 1, 1]);
+    assert_eq!(multi.combine.unwrap().grid, [2, 1, 1]);
+
+    // Tiled parameter VJP (`inner > 1`).
+    let tiled_params =
+        plan_norm_vjp_params(DType::F32, vjp_flags, tiled, NORM_PARAM_ROW_CHUNK).unwrap();
+    // rows = 300 * 5 = 1500 -> ceil(1500 / 128) = 12 chunks.
+    assert_eq!(tiled_params.split.chunks, 12);
+    assert_eq!(tiled_params.partials_elements, 12 * 64);
+    assert_eq!(tiled_params.partials.grid, [64 * 12, 1, 1]);
+    assert_eq!(tiled_params.partials.block, [128, 1, 1]);
+    assert_eq!(tiled_params.combine.unwrap().grid, [1, 1, 1]);
+
+    // Empty shape.
+    let empty = RowShape::new(0, 64, 4).unwrap();
+    let empty_plan =
+        plan_norm_vjp_params(DType::F32, vjp_flags, empty, NORM_PARAM_ROW_CHUNK).unwrap();
+    assert!(empty_plan.partials.is_empty());
+    assert!(empty_plan.combine.is_none());
+
+    // Refusals.
+    assert_eq!(
+        plan_norm_forward(DType::I64, ln_flags, shape),
+        Err(Error::UnsupportedDType)
+    );
+    assert_eq!(
+        plan_norm_vjp_input(DType::F32, ln_flags, shape),
+        Err(Error::UnsupportedOp)
+    );
+    assert_eq!(
+        plan_norm_vjp_params(DType::F32, ln_flags, shape, NORM_PARAM_ROW_CHUNK),
+        Err(Error::UnsupportedOp)
+    );
+    assert_eq!(
+        plan_norm_vjp_params(
+            DType::F32,
+            NormFlags {
+                center: true,
+                has_weight: false,
+                has_bias: false,
+                emit_stats: false,
+            },
+            shape,
+            NORM_PARAM_ROW_CHUNK,
+        ),
+        Err(Error::UnsupportedOp)
+    );
+    assert_eq!(
+        plan_norm_vjp_params(DType::F32, vjp_flags, shape, 0),
+        Err(Error::InvalidSplit)
+    );
+    assert_eq!(
+        plan_norm_forward_split(DType::F32, ln_flags, tiled, 32),
+        Err(Error::StrategyMismatch)
     );
 }

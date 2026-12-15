@@ -73,6 +73,13 @@ transposed operand through shared memory, so its read and the destination's writ
 are both coalesced (tenferro-rs#2973). They are bit-identical to the strided entries;
 `select_tile_axes` says when to use them. See [the slice plan](docs/design/slice-tiled-elementwise.md).
 
+Revision 18 adds the softmax and normalization row families (`cuda/src/softmax.cu` and
+`cuda/src/norm.cu`, 14 `F32`/`F64` entries): `softmax`, `log_softmax`, `masked_softmax`,
+`masked_log_softmax`, `layer_norm` and `rms_norm` — forward, input VJP, norm parameter VJP,
+and split long-row partials/combine passes over `[inner, axis_len, outer]` views, in both
+contiguous (`inner == 1`) and coalesced tiled (`inner > 1`) schedules. See
+[the slice plan](docs/design/slice-nn-row-families.md).
+
 Not implemented, deliberately: nothing in the kernel inventory. Compilation, module
 loading and artifact persistence are the caller's, per
 [the prepare contract](docs/design/cubecl-kernel-port.md#preparation-compilation-and-private-caches);

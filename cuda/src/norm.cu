@@ -105,7 +105,9 @@ __device__ __forceinline__ T block_reduce_sum(T value) {
     }
   }
   __syncthreads();
-  return warp_vals[0];
+  const T result = warp_vals[0];
+  __syncthreads();
+  return result;
 }
 
 template <typename T>
@@ -146,7 +148,8 @@ __device__ __forceinline__ WelfordState<T> block_reduce_welford(WelfordState<T> 
     }
   }
   __syncthreads();
-  WelfordState<T> out = {warp_count[0], warp_mean[0], warp_m2[0]};
+  const WelfordState<T> out = {warp_count[0], warp_mean[0], warp_m2[0]};
+  __syncthreads();
   return out;
 }
 

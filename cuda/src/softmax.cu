@@ -109,7 +109,9 @@ __device__ __forceinline__ T block_reduce_max(T value) {
     }
   }
   __syncthreads();
-  return warp_vals[0];
+  const T result = warp_vals[0];
+  __syncthreads();
+  return result;
 }
 
 template <typename T>
@@ -136,7 +138,9 @@ __device__ __forceinline__ T block_reduce_sum(T value) {
     }
   }
   __syncthreads();
-  return warp_vals[0];
+  const T result = warp_vals[0];
+  __syncthreads();
+  return result;
 }
 
 template <typename T>
@@ -172,7 +176,8 @@ __device__ __forceinline__ SoftmaxState<T> block_reduce_softmax(SoftmaxState<T> 
     }
   }
   __syncthreads();
-  SoftmaxState<T> out = {warp_m[0], warp_sum[0]};
+  const SoftmaxState<T> out = {warp_m[0], warp_sum[0]};
+  __syncthreads();
   return out;
 }
 

@@ -91,6 +91,90 @@ gelu_tanh), which need literals and a branch.
   `Error::FusionOperand`; a compare or select on a complex dtype is
   `Error::FusionEligibility`. No new `Error` variant.
 
+### 2.2 Strided layout variant, declarations header and ABI manifest (issue #74)
+
+Added 2026-12-15 for work package B of issue #1 (tensor4all/t4a-cuda-kernels#74): the
+emitter's output must serve operands whose **shape, strides and offsets are runtime
+arguments**, with a header and an ABI manifest a consumer can use without this
+crate's Rust types.
+
+```rust
+pub enum FusionLayout { Contiguous, Strided { rank: u32 } }
+
+pub fn emit_fusion_strided(plan: &FusionPlan, rank: u32) -> Result<EmittedFusion, Error>;
+pub fn plan_fused_strided(emitted: &EmittedFusion,
+                          outputs: &[(LayoutRef<'_>, i64)],
+                          inputs: &[(LayoutRef<'_>, i64)]) -> Result<FusedStridedLaunch, Error>;
+
+impl EmittedFusion {
+    pub fn header(&self) -> &str;            // declarations, part of source() verbatim
+    pub fn abi_manifest(&self) -> &str;      // canonical JSON
+    pub fn layout(&self) -> FusionLayout;
+    pub fn parameters(&self) -> &[FusionParameter];   // argument order, C type, size, align
+    pub fn parameter_bytes(&self) -> usize;
+}
+```
+
+- **Classification.** Only the layout variant and, for `Strided`, the rank are
+  compile-time; both enter the artifact key (a tag, then the rank). Every extent,
+  stride and offset is a runtime value. This is the split the
+  [performance-preservation contract](cubecl-performance-parity.md) asks for: the rank
+  is a classified specialization (the decode is unrolled per axis in the emitted text),
+  the layout values travel by value with no device upload. `FusionManifest` is
+  unchanged, so `emit_fusion` callers see no API change.
+- **Strided entry.** All operands share one logical shape (axis 0 fastest, as
+  `t4a_cuda_layout`); each operand has its own signed strides and offset. An input may
+  broadcast (stride zero) and any stride may be negative; an output may not broadcast a
+  non-empty axis. The signature is
+  `(T* out0.., const T* in0.., t4a_fused_layout layout, long long len)`, where the
+  emitted declarations define
+
+  ```c
+  typedef struct { long long offset; long long strides[R]; } t4a_fused_operand;
+  typedef struct { long long extents[R]; t4a_fused_operand operand[N]; } t4a_fused_layout;
+  ```
+
+  with `R` the rank (arrays omitted at rank 0) and `N` = outputs + inputs, outputs
+  first. Every field is a `long long`, so the struct has no padding and the header
+  carries `static_assert`s of its size. The body decodes the flat index once
+  (`%`/`/` per axis, no division on the last axis) and forms one address per operand.
+  The by-value struct counts against `MAX_FUSION_PARAMETER_BYTES` (8 × (R + N·(R+1))
+  bytes plus the pointers and `len`); a plan beyond it is `Error::FusionTooLarge`, a
+  rank above `MAX_RANK` is `Error::RankOutOfRange`.
+- **Runtime planning.** `plan_fused_strided` checks the operand counts against the
+  manifest (`FusionOperand`), equal rank (`RankLength`) and extents (`ShapeMismatch`),
+  non-broadcast outputs (`BroadcastDestination`, skipped for an empty shape, which
+  writes nothing), each layout against its allocation (`OffsetOutOfSpan`), and returns
+  the flat launch over the extent product, `len`, and the **exact bytes** of the
+  by-value `layout` argument. The partial sums of the device address stay between the
+  layout's minimum and maximum reachable offsets, so the span check also rules out
+  intermediate overflow. Disjointness of the outputs from each other and from the
+  inputs remains the caller's contract, as everywhere in the ABI.
+- **Header.** `header()` holds the struct typedefs (plain C, so a host C caller can
+  pack the argument itself) and the entry prototype under `__CUDACC__`; it expects
+  `t4a/abi.cuh` before it. The source is the banner, `abi.cuh` verbatim, the header
+  verbatim and the definition, and the prototype and definition share one generated
+  parameter list, so they cannot disagree. The source still includes nothing.
+- **ABI manifest.** `abi_manifest()` is canonical JSON
+  (`"format": "t4a-fused-elementwise-manifest/1"`): entry, ABI revision, dtype, layout,
+  rank (`null` for contiguous), operand counts, block, index width, `includes: []`,
+  `parameter_bytes` and each parameter's name, kind, C type, size and alignment. It is
+  derived from the same inputs as the source, so it adds nothing to the key.
+- **Golden sources.** `tests/fusion_golden.rs` pins the emitted text for every eligible
+  (op, dtype) pair, the contiguous and strided rank 0/1/2/4 variants of every dtype
+  (header, kernel and manifest) and the special literals, under
+  `tests/data/fusion-golden/`; `T4A_BLESS_FUSION_GOLDEN=1` regenerates them for review.
+  Hosted CI writes the same cases out with `T4A_FUSION_EMIT_DIR` and compiles each with
+  `nvcc` and no include path.
+- **Numerical evidence.** `tests/gpu_fusion_strided.rs` is the device test: NVRTC
+  compile, then launches through the C ABI alone (pointers, the packed layout bytes,
+  `len`) of one artifact across five shapes of rank 3 (one compile, one load), ranks
+  0–4, and a C64 plan, with permuted, negative, broadcast and offset views and
+  sentinel-filled padded outputs.
+- **Performance.** No parity claim for the strided fused path: it pays one 64-bit
+  division per non-last axis per element. A 32-bit decode or a contiguous-fast-path
+  check is a later, benchmarked change.
+
 ## 3. Emitted source
 
 Self-contained CUDA C++, no `#include`, so the artifact key is a function of the
@@ -252,8 +336,8 @@ GPU (local A100, `tests/gpu_fusion.rs`), as the reference consumer:
 
 ## 8. Deliberate exclusions
 
-- Strided/broadcast fused inputs: the baseline fuses identity views only. A
-  stride-capable fused path is a later extension, not a prerequisite.
+- ~~Strided/broadcast fused inputs~~: added in §2.2 (issue #74) as the `Strided`
+  layout variant; the contiguous entry is unchanged.
 - Code generation for non-elementwise work (reductions, scatter, linalg) and any
   CUDA-graph or scheduler facility.
 - Narrow-index variants (64-bit indexing only, declared above).

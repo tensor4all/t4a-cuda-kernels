@@ -139,6 +139,11 @@ name = "gpu_fusion"
 path = "tests/gpu_fusion.rs"
 required-features = ["gpu-tests"]
 
+[[test]]
+name = "gpu_fusion_strided"
+path = "tests/gpu_fusion_strided.rs"
+required-features = ["gpu-tests"]
+
 [[example]]
 name = "bench_kernels"
 path = "examples/bench_kernels.rs"

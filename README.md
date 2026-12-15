@@ -125,7 +125,10 @@ APIs do not allocate device scratch or create runtime objects.
 The fused-expression emitter (`t4a_cuda_kernels::fusion`) receives a small
 runtime-independent operation description: a dtype, the input count, a topologically
 ordered instruction list and the live-out values. It emits a self-contained CUDA C++
-kernel whose only runtime arguments are the buffer pointers and `len`; extents,
+kernel whose only runtime arguments are the buffer pointers and `len` (the
+contiguous variant) or the pointers, a by-value layout of every operand and `len`
+(the strided variant of a classified rank, `emit_fusion_strided`), together with a
+declarations header and a JSON ABI manifest; extents,
 strides and offsets never enter the source, and the artifact key is the canonical
 key material (source plus the caller's compiler options, target and compiler
 identity). The caller compiles or retrieves cached artifacts during prepare, binds
@@ -146,12 +149,13 @@ and every pull request, on GitHub-hosted runners, never on a GPU.
 | Job | What it proves |
 | --- | --- |
 | `rust` | `cargo fmt --check`, `cargo clippy --all-targets -D warnings`, the host test lane (`cargo test`), and that the device test suites still build (`cargo test --features gpu-tests --no-run` and `--features gpu-tests-metal --no-run`) |
-| `kernel-compile` | every `cuda/src/*.cu` compiles with `nvcc -std=c++17 -cubin -arch=sm_80 -I cuda/include`, and so does `tests/cuda/cbrng_kernels.cu` with `--fmad=false`, using the CUDA 12.6.3 toolkit installed by `Jimver/cuda-toolkit` (installer cached between runs) on `ubuntu-22.04` |
+| `kernel-compile` | every `cuda/src/*.cu` compiles with `nvcc -std=c++17 -cubin -arch=sm_80 -I cuda/include`, so does `tests/cuda/cbrng_kernels.cu` with `--fmad=false`, and so does every golden case of the fused-expression emitter (written out by `tests/fusion_golden.rs`, compiled with no include path), using the CUDA 12.6.3 toolkit installed by `Jimver/cuda-toolkit` (installer cached between runs) on `ubuntu-22.04` |
 
 The host test lane is exactly the test set that needs no CUDA: each `tests/gpu_*.rs`
 target declares `required-features = ["gpu-tests"]`, so a default `cargo test` runs
-`tests/planning.rs` (88 host-planning tests) and `tests/fusion.rs` (7 emitter
-tests) and nothing that touches a device. `tests/metal_kernels.rs` is the same shape
+`tests/planning.rs` (88 host-planning tests), `tests/fusion.rs`,
+`tests/fusion_strided.rs` and `tests/fusion_golden.rs` (the emitter, its strided
+planning and its golden sources) and nothing that touches a device. `tests/metal_kernels.rs` is the same shape
 for Metal (`required-features = ["gpu-tests-metal"]`), so the host lane runs
 `tests/metal_planning.rs` and never opens a Metal device. The `gpu-tests` feature
 binds `cudarc` and `gpu-tests-metal` binds `t4a-metal-runtime`; both suites need a

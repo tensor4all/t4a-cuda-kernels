@@ -24,9 +24,10 @@ pub mod fusion;
 pub mod metal;
 
 pub use fusion::{
-    artifact_key, emit_fusion, plan_fused, ArtifactKey, EmittedFusion, FusionInstruction,
-    FusionManifest, FusionOp, FusionOperand, FusionPlan, FUSION_ENTRY, MAX_FUSION_INSTRUCTIONS,
-    MAX_FUSION_PARAMETER_BYTES,
+    artifact_key, emit_fusion, emit_fusion_strided, plan_fused, plan_fused_strided, ArtifactKey,
+    EmittedFusion, FusedStridedLaunch, FusionInstruction, FusionLayout, FusionManifest, FusionOp,
+    FusionOperand, FusionParameter, FusionParameterKind, FusionPlan, FUSION_ENTRY,
+    MAX_FUSION_INSTRUCTIONS, MAX_FUSION_PARAMETER_BYTES,
 };
 
 /// The kernel sources a consumer compiles with NVRTC.

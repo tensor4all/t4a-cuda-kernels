@@ -1,0 +1,53 @@
+==== Add ====
+extern "C" __global__ void t4a_fused_elementwise(t4a_cuda_c64* out0, const t4a_cuda_c64* in0, const t4a_cuda_c64* in1, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const t4a_cuda_c64 v0 = in0[index];
+  const t4a_cuda_c64 v1 = in1[index];
+  const t4a_cuda_c64 v2 = t4a_cuda_add(v0, v1);
+  out0[index] = v2;
+}
+==== Mul ====
+extern "C" __global__ void t4a_fused_elementwise(t4a_cuda_c64* out0, const t4a_cuda_c64* in0, const t4a_cuda_c64* in1, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const t4a_cuda_c64 v0 = in0[index];
+  const t4a_cuda_c64 v1 = in1[index];
+  const t4a_cuda_c64 v2 = t4a_cuda_mul(v0, v1);
+  out0[index] = v2;
+}
+==== Div ====
+extern "C" __global__ void t4a_fused_elementwise(t4a_cuda_c64* out0, const t4a_cuda_c64* in0, const t4a_cuda_c64* in1, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const t4a_cuda_c64 v0 = in0[index];
+  const t4a_cuda_c64 v1 = in1[index];
+  const t4a_cuda_c64 v2 = t4a_cuda_div_complex(v0, v1);
+  out0[index] = v2;
+}
+==== Neg ====
+extern "C" __global__ void t4a_fused_elementwise(t4a_cuda_c64* out0, const t4a_cuda_c64* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const t4a_cuda_c64 v0 = in0[index];
+  const t4a_cuda_c64 v1 = t4a_cuda_neg(v0);
+  out0[index] = v1;
+}
+==== Conj ====
+extern "C" __global__ void t4a_fused_elementwise(t4a_cuda_c64* out0, const t4a_cuda_c64* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const t4a_cuda_c64 v0 = in0[index];
+  const t4a_cuda_c64 v1 = t4a_cuda_conj(v0);
+  out0[index] = v1;
+}

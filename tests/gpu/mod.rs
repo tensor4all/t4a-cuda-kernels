@@ -17,8 +17,8 @@ use std::sync::{Mutex, OnceLock};
 use cudarc::driver::result as drv;
 use cudarc::driver::sys;
 use t4a_cuda_kernels::{
-    CAxisValues, CAxisValuesAny, CGatherPlan, CGatherPlanAny, CLayout, CLayoutAny, CScatterPlan,
-    CScatterPlanAny, CTransposeConfig, Launch,
+    CAxisValues, CAxisValuesAny, CGatherPlan, CGatherPlanAny, CLayout, CLayoutAny, CMaskMap,
+    CScatterPlan, CScatterPlanAny, CTransposeConfig, Launch,
 };
 
 thread_local! {
@@ -366,6 +366,14 @@ impl Slot {
 
     pub fn scatter_plan(value: &CScatterPlan) -> Slot {
         Slot::store(value)
+    }
+
+    pub fn mask_map(value: &CMaskMap) -> Slot {
+        Slot::store(value)
+    }
+
+    pub fn null_ptr() -> Slot {
+        Slot::store(&0u64)
     }
 
     pub fn f64(value: f64) -> Slot {

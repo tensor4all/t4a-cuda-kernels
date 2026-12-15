@@ -1,4 +1,4 @@
-# C kernel ABI (revision 17)
+# C kernel ABI (revision 18)
 
 Every entry is an `extern "C" __global__` CUDA function in `cuda/src/`. A caller
 loads the compiled module into its own context, looks the symbol up by the name
@@ -22,7 +22,7 @@ and revision; it is documented at the end of this file under "Metal: the
 
 ## Revision
 
-`T4A_CUDA_ABI_REVISION == 17`. Revision 2 added `t4a_cuda_axis_values` and the
+`T4A_CUDA_ABI_REVISION == 18`. Revision 2 added `t4a_cuda_axis_values` and the
 diagonal, windowing and validation-status entries; revision 3 added the reduction
 entries; revision 4 added gather and additive scatter; revision 5 added the dtype
 conversion entry; revision 6 added the elementwise, comparison and
@@ -51,7 +51,11 @@ general-path twin, no new struct and no new tag (see "Revision 16");
 revision 17 raises `T4A_CUDA_MAX_RANK` from 8 to 25 (see "Revision 17"): the four fixed-rank
 by-value PODs grow (`t4a_cuda_layout`, `t4a_cuda_axis_values`, `t4a_cuda_gather_plan`,
 `t4a_cuda_scatter_plan`) — this is a binary ABI break for every consumer — while all symbol
-names, parameter type names, and revision-9 `*_any` struct layouts remain unchanged. Any
+names, parameter type names, and revision-9 `*_any` struct layouts remain unchanged;
+revision 18 adds the softmax and normalization row-family entries (`cuda/src/softmax.cu`,
+`cuda/src/norm.cu`), their flag enums (`t4a_cuda_softmax_flags`, `t4a_cuda_norm_flags`) and
+the broadcast byte-mask descriptor `t4a_cuda_mask_map` (see "Revision 18"), with no `_any`
+twins and no change to existing structs or symbols. Any
 change to a struct layout, an entry signature, an element type
 mapping, a launch contract or a documented numerical topology (which elements a
 reduction combines, and in what order) requires a further revision bump and an entry in the
@@ -72,6 +76,7 @@ compilation/artifact key of any consumer that caches compiled code.
 | `t4a_cuda_scatter_plan_any` | 48 | 8 | revision 9 general-path scatter maps |
 | `t4a_cuda_c32` | 8 | 4 | interleaved `re, im`; matches `num_complex::Complex32`, not `float2` (align 8) |
 | `t4a_cuda_c64` | 16 | 8 | interleaved `re, im`; matches `num_complex::Complex64`, not `double2` (align 16) |
+| `t4a_cuda_mask_map` | 40 | 8 | revision 18 softmax broadcast byte-mask map (`inner_stride`, `axis_stride`, `outer_stride`, `inner_table`, `outer_table`) |
 
 ```c
 typedef struct {              /* offsets: rank 0, reserved 4, offset 8, extents 16, strides 216 */
@@ -1224,6 +1229,9 @@ identical.
 | one-thread entries (`init_validation`, `extract_invalid_*`) | `(1, 1, 1)` | `(1, 1, 1)` | 0 |
 | `validate_real_cast` | `(ceil(len/stride/256), 1, 1)` | `(256, 1, 1)` | 0 |
 | `t4a_cuda_tiled_transpose` | `(ceil(M/tile), ceil(N/tile), batches)` | `(tile/vector_width, block_rows, 1)` | `tile*(tile+padding)*element_size` |
+| revision 18 row families (single launch) | contiguous (`inner == 1`): `(min(outer, 2^31-1), 1, 1)`; tiled (`inner > 1`): `(min(ceil(inner/256) * outer, 2^31-1), 1, 1)` | contiguous: `(32|64|128|256, 1, 1)` from `axis_len`; tiled: `(256, 1, 1)` | contiguous: `axis_len * element_size` (forward) or `2 * axis_len * element_size` (VJP) when `<= 32 KiB`, else 0; tiled: 0 |
+| revision 18 row families (split long row) | `(min(outer * chunks, 2^31-1), 1, 1)` for both partials and combine | `(32|64|128|256, 1, 1)` from `chunk_len` | 0 |
+| revision 18 `norm_vjp_params_partials` / `_combine` | partials: contiguous `(min(ceil(axis_len/256) * row_chunks, 2^31-1), 1, 1)`, tiled `(min(axis_len * row_chunks, 2^31-1), 1, 1)`; combine: `(ceil(axis_len/256), 1, 1)` | partials: contiguous `(256, 1, 1)`, tiled `(32|64|128|256, 1, 1)`; combine: `(256, 1, 1)` | 0 |
 
 `grid.x <= 2^31-1` and `grid.y, grid.z <= 65535`, each checked by the facade.
 A validated empty request (`len == 0`, or a zero extent, or zero batches) plans
@@ -1249,7 +1257,7 @@ not reshape the metadata into a device upload to avoid that work.
 The Metal entry set is a second ABI beside the CUDA one, and it is not a
 revision of it: Metal kernels are MSL (`kernel void`, `[[buffer(n)]]`), which is
 not CUDA-source compatible, and `T4A_METAL_ABI_REVISION == 2` is independent of
-`T4A_CUDA_ABI_REVISION == 17`. Header:
+`T4A_CUDA_ABI_REVISION == 18`. Header:
 [`metal/include/t4a/abi.msl`](../../metal/include/t4a/abi.msl). A wrong-vendor
 lookup fails by name, as the vendor-prefix rule requires.
 
@@ -1568,3 +1576,114 @@ the inner window-position search loops bound by `plan.window_rank` at runtime in
 over `T4A_CUDA_MAX_RANK`, avoiding cubic unroll expansion while keeping `plan` in constant memory
 and `base` in registers. The Metal ABI keeps its own eight-slot structs
 (`T4A_METAL_ABI_REVISION == 2`, `metal::MAX_RANK == 8`).
+
+## Revision 18: softmax and normalization row families
+
+Adds 14 `F32`/`F64` entries in two translation units (`cuda/src/softmax.cu` and
+`cuda/src/norm.cu`) serving the softmax family (`softmax`, `log_softmax`, `masked_softmax`,
+`masked_log_softmax`) and the normalization family (`layer_norm`, `rms_norm`), forward and
+VJP, plus split long-row passes and parameter-gradient reductions. Both families operate on a
+column-major `[inner, axis_len, outer]` view where element `(i, j, o)` is at
+`i + inner * (j + axis_len * o)` and row `(i, o)` is at `i + inner * o`. Because the view is
+parameterized by three `long long` extents rather than a fixed-rank layout POD, none of these
+entries has a rank cap or an `_any` twin.
+
+### Flags and mask map
+
+```c
+typedef enum {
+  T4A_CUDA_SOFTMAX_LOG = 1 << 0,
+  T4A_CUDA_SOFTMAX_MASKED = 1 << 1,
+  T4A_CUDA_SOFTMAX_MASK_DY = 1 << 2
+} t4a_cuda_softmax_flags;
+
+typedef enum {
+  T4A_CUDA_NORM_CENTER = 1 << 0,
+  T4A_CUDA_NORM_HAS_WEIGHT = 1 << 1,
+  T4A_CUDA_NORM_HAS_BIAS = 1 << 2,
+  T4A_CUDA_NORM_EMIT_STATS = 1 << 3
+} t4a_cuda_norm_flags;
+
+typedef struct {              /* size 40, align 8; offsets 0, 8, 16, 24, 32 */
+  long long inner_stride;
+  long long axis_stride;
+  long long outer_stride;
+  const long long* inner_table;
+  const long long* outer_table;
+} t4a_cuda_mask_map;
+```
+
+`t4a_cuda_kernels::CMaskMap` is the `#[repr(C)]` Rust mirror; both sides assert size, alignment
+and field offsets. When `T4A_CUDA_SOFTMAX_MASKED` is clear, `mask` and `mask_map` are ignored
+and never dereferenced. When set, byte `mask[inner_map(i) + j * axis_stride + outer_map(o)]`
+masks out the element when equal to `0` and keeps it when non-zero; a non-null `inner_table`
+(length `inner`) or `outer_table` (length `outer`) lives in caller-owned device memory and
+overrides the corresponding linear stride.
+
+### Entries
+
+| Symbol | Arguments |
+| --- | --- |
+| `t4a_cuda_softmax_forward` | `(void* y, const void* x, const unsigned char* mask, int dtype, int flags, t4a_cuda_mask_map mask_map, long long inner, long long axis_len, long long outer)` |
+| `t4a_cuda_softmax_forward_partials` | `(void* partials, const void* x, const unsigned char* mask, int dtype, int flags, t4a_cuda_mask_map mask_map, long long inner, long long axis_len, long long outer, long long chunks, long long chunk_len)` |
+| `t4a_cuda_softmax_forward_combine` | `(void* y, const void* x, const unsigned char* mask, const void* partials, int dtype, int flags, t4a_cuda_mask_map mask_map, long long inner, long long axis_len, long long outer, long long chunks, long long chunk_len)` |
+| `t4a_cuda_softmax_vjp` | `(void* dx, const void* y, const void* dy, const unsigned char* mask, int dtype, int flags, t4a_cuda_mask_map mask_map, long long inner, long long axis_len, long long outer)` |
+| `t4a_cuda_softmax_vjp_partials` | `(void* partials, const void* y, const void* dy, const unsigned char* mask, int dtype, int flags, t4a_cuda_mask_map mask_map, long long inner, long long axis_len, long long outer, long long chunks, long long chunk_len)` |
+| `t4a_cuda_softmax_vjp_combine` | `(void* dx, const void* y, const void* dy, const unsigned char* mask, const void* partials, int dtype, int flags, t4a_cuda_mask_map mask_map, long long inner, long long axis_len, long long outer, long long chunks, long long chunk_len)` |
+| `t4a_cuda_norm_forward` | `(void* y, void* mean_out, void* inv_out, const void* x, const void* weight, const void* bias, int dtype, int flags, double eps, long long inner, long long axis_len, long long outer)` |
+| `t4a_cuda_norm_forward_partials` | `(void* partials, const void* x, int dtype, int flags, long long inner, long long axis_len, long long outer, long long chunks, long long chunk_len)` |
+| `t4a_cuda_norm_forward_combine` | `(void* y, void* mean_out, void* inv_out, const void* x, const void* weight, const void* bias, const void* partials, int dtype, int flags, double eps, long long inner, long long axis_len, long long outer, long long chunks, long long chunk_len)` |
+| `t4a_cuda_norm_vjp_input` | `(void* dx, const void* x, const void* dy, const void* mean, const void* inv, const void* weight, int dtype, int flags, long long inner, long long axis_len, long long outer)` |
+| `t4a_cuda_norm_vjp_input_partials` | `(void* partials, const void* x, const void* dy, const void* mean, const void* inv, const void* weight, int dtype, int flags, long long inner, long long axis_len, long long outer, long long chunks, long long chunk_len)` |
+| `t4a_cuda_norm_vjp_input_combine` | `(void* dx, const void* x, const void* dy, const void* mean, const void* inv, const void* weight, const void* partials, int dtype, int flags, long long inner, long long axis_len, long long outer, long long chunks, long long chunk_len)` |
+| `t4a_cuda_norm_vjp_params_partials` | `(void* partials_dw, void* partials_db, const void* x, const void* dy, const void* mean, const void* inv, int dtype, int flags, long long inner, long long axis_len, long long outer, long long row_chunks, long long chunk_rows)` |
+| `t4a_cuda_norm_vjp_params_combine` | `(void* dweight, void* dbias, const void* partials_dw, const void* partials_db, int dtype, int flags, long long axis_len, long long row_chunks)` |
+
+### Semantics and numerical contract
+
+- **Schedules.** `inner == 1` selects the contiguous schedule (one block per row or per
+  `(row, chunk)` slice); `inner > 1` selects the tiled schedule (threads march along `inner`
+  for coalesced loads and stores). Split long-row entries (`*_partials` / `*_combine` except
+  `norm_vjp_params_*`) serve the contiguous schedule only (`inner == 1`).
+- **Short-row staging.** On the single-launch contiguous path, `t4a_cuda_softmax_forward` and
+  `t4a_cuda_norm_forward` stage one row in dynamic shared memory when
+  `axis_len * sizeof(T) <= T4A_CUDA_ROW_SHARED_BUDGET` (32 KiB), reading `x` once and writing
+  `y` once; `t4a_cuda_softmax_vjp` and `t4a_cuda_norm_vjp_input` stage two arrays when
+  `2 * axis_len * sizeof(T) <= T4A_CUDA_ROW_SHARED_BUDGET`. Longer rows use the online
+  Milakov–Gimelshein / Welford–Chan recurrences (or two-pass VJP) with zero dynamic shared
+  memory.
+- **Softmax forward.** Masked elements are read as `-inf` before any reduction so masked `NaN`
+  or `+inf` inputs cannot poison a row. `m = max_j x'[j]` (NaN-propagating via
+  `t4a_cuda_nan_max`), `m' = max(m, lowest_finite)`, `s[j] = x'[j] - m'`,
+  `sum = sum_j exp(s[j])`, `sum' = max(sum, min_positive_normal)`, and
+  `y[j] = log ? (s[j] - log(sum')) : (exp(s[j]) / sum')` using `t4a_cuda_exp` / `t4a_cuda_log`.
+  An all-masked or all-`-inf` row produces `y = 0` (`softmax`) or `y = -inf` (`log_softmax`);
+  any participating `NaN` or `+inf` yields `NaN` across the row.
+- **Softmax VJP.** Closed form: `dx[j] = y[j] * (dy[j] - sum(y * dy))` (`softmax`) or
+  `dx[j] = dy[j] - exp(y[j]) * sum(dy)` (`log_softmax`). Masked entries select exact `0` in
+  `dx` (never `0 * dy`). When `T4A_CUDA_SOFTMAX_MASK_DY` is set alongside
+  `T4A_CUDA_SOFTMAX_MASKED`, masked `dy` entries are excluded from the row dot/sum reduction;
+  when clear, the reduction sums all entries while masked outputs still select `0`.
+- **Norm forward.** `mean = sum_j x[j] / n` (`T4A_CUDA_NORM_CENTER` only),
+  `c[j] = center ? (x[j] - mean) : x[j]`, `var = sum_j c[j]^2 / n`,
+  `inv = t4a_cuda_rsqrt(var + eps)`, `y[j] = ((c[j] * inv) [* weight[j]]) [+ bias[j]]`.
+  When `T4A_CUDA_NORM_EMIT_STATS` is set, `inv_out[i + inner * o]` (and `mean_out[i + inner * o]`
+  when `CENTER`) is written; otherwise both pointers may be `NULL`. Compile with `--fmad=false`
+  when matching unfused affine rounding.
+- **Norm VJP.** `t4a_cuda_norm_vjp_input` recomputes `xhat[j] = c[j] * inv[row]` and computes
+  `g[j] = has_weight ? dy[j] * weight[j] : dy[j]`, `c0 = center ? sum(g) / n : 0`,
+  `c1 = sum(g * xhat) / n`, `dx[j] = inv[row] * (g[j] - c0 - xhat[j] * c1)`.
+  `t4a_cuda_norm_vjp_params_partials` reduces `dweight[j] = sum_{i,o} dy * xhat` and/or
+  `dbias[j] = sum_{i,o} dy` in fixed `chunk_rows` slices into `[row_chunks, axis_len]` partials;
+  when `row_chunks == 1`, pass 1 writes `dweight`/`dbias` directly and
+  `t4a_cuda_norm_vjp_params_combine` is skipped; otherwise pass 2 sums `row_chunks` partials in
+  ascending chunk order.
+- **Partials buffers and aliasing.** Every written output (`y`, `dx`, `mean_out`, `inv_out`,
+  `dweight`, `dbias`, `partials*`) must be disjoint from every read operand and from every
+  other written output of the same launch. Split partials sizes (in elements of the operation
+  dtype): `softmax_forward` `2 * outer * chunks`, `softmax_vjp` `outer * chunks`,
+  `norm_forward` `2 * outer * chunks`, `norm_vjp_input` `2 * outer * chunks`, and
+  `norm_vjp_params` `row_chunks * axis_len` per active parameter (`dweight` / `dbias`).
+  Empty shapes (`inner == 0 || axis_len == 0 || outer == 0`) plan `Launch::EMPTY` (zero
+  launches); for `norm_vjp_params` with `axis_len > 0` and zero rows, the caller zero-fills
+  `dweight`/`dbias`.

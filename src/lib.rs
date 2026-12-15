@@ -88,12 +88,20 @@ pub mod source {
             source: include_str!("../cuda/src/movement.cu"),
         },
         Module {
+            name: "norm",
+            source: include_str!("../cuda/src/norm.cu"),
+        },
+        Module {
             name: "reduce",
             source: include_str!("../cuda/src/reduce.cu"),
         },
         Module {
             name: "rrqr",
             source: include_str!("../cuda/src/rrqr.cu"),
+        },
+        Module {
+            name: "softmax",
+            source: include_str!("../cuda/src/softmax.cu"),
         },
         Module {
             name: "validation",
@@ -145,7 +153,7 @@ pub mod source {
 /// device memory, selected through [`RankVariant`].
 pub const MAX_RANK: usize = 25;
 /// Version of the C ABI described by this crate.
-pub const ABI_REVISION: u32 = 17;
+pub const ABI_REVISION: u32 = 18;
 /// Threads per block for the flat (element-wise) entries.
 pub const FLAT_BLOCK: u32 = 256;
 /// Lanes per block for the plane-reduction entries: one 32-lane plane per block.
@@ -594,10 +602,24 @@ pub enum Entry {
     StridedSelect,
     TiledUnary,
     TiledBinary,
+    SoftmaxForward,
+    SoftmaxForwardPartials,
+    SoftmaxForwardCombine,
+    SoftmaxVjp,
+    SoftmaxVjpPartials,
+    SoftmaxVjpCombine,
+    NormForward,
+    NormForwardPartials,
+    NormForwardCombine,
+    NormVjpInput,
+    NormVjpInputPartials,
+    NormVjpInputCombine,
+    NormVjpParamsPartials,
+    NormVjpParamsCombine,
 }
 
 impl Entry {
-    pub const ALL: [Entry; 64] = [
+    pub const ALL: [Entry; 78] = [
         Entry::FillZero,
         Entry::FillZeroView,
         Entry::CopyExact,
@@ -662,6 +684,20 @@ impl Entry {
         Entry::StridedSelect,
         Entry::TiledUnary,
         Entry::TiledBinary,
+        Entry::SoftmaxForward,
+        Entry::SoftmaxForwardPartials,
+        Entry::SoftmaxForwardCombine,
+        Entry::SoftmaxVjp,
+        Entry::SoftmaxVjpPartials,
+        Entry::SoftmaxVjpCombine,
+        Entry::NormForward,
+        Entry::NormForwardPartials,
+        Entry::NormForwardCombine,
+        Entry::NormVjpInput,
+        Entry::NormVjpInputPartials,
+        Entry::NormVjpInputCombine,
+        Entry::NormVjpParamsPartials,
+        Entry::NormVjpParamsCombine,
     ];
 
     /// Exported CUDA symbol; equal to the name documented in the ABI.
@@ -731,6 +767,20 @@ impl Entry {
             Entry::StridedSelect => "t4a_cuda_strided_select",
             Entry::TiledUnary => "t4a_cuda_tiled_unary",
             Entry::TiledBinary => "t4a_cuda_tiled_binary",
+            Entry::SoftmaxForward => "t4a_cuda_softmax_forward",
+            Entry::SoftmaxForwardPartials => "t4a_cuda_softmax_forward_partials",
+            Entry::SoftmaxForwardCombine => "t4a_cuda_softmax_forward_combine",
+            Entry::SoftmaxVjp => "t4a_cuda_softmax_vjp",
+            Entry::SoftmaxVjpPartials => "t4a_cuda_softmax_vjp_partials",
+            Entry::SoftmaxVjpCombine => "t4a_cuda_softmax_vjp_combine",
+            Entry::NormForward => "t4a_cuda_norm_forward",
+            Entry::NormForwardPartials => "t4a_cuda_norm_forward_partials",
+            Entry::NormForwardCombine => "t4a_cuda_norm_forward_combine",
+            Entry::NormVjpInput => "t4a_cuda_norm_vjp_input",
+            Entry::NormVjpInputPartials => "t4a_cuda_norm_vjp_input_partials",
+            Entry::NormVjpInputCombine => "t4a_cuda_norm_vjp_input_combine",
+            Entry::NormVjpParamsPartials => "t4a_cuda_norm_vjp_params_partials",
+            Entry::NormVjpParamsCombine => "t4a_cuda_norm_vjp_params_combine",
         }
     }
 
@@ -803,7 +853,21 @@ impl Entry {
             | Entry::ApplyReflector
             | Entry::ExtractR
             | Entry::PrefixRank => &[DType::F32, DType::F64, DType::C32, DType::C64],
-            Entry::SelectPivot => &[DType::F32, DType::F64],
+            Entry::SelectPivot
+            | Entry::SoftmaxForward
+            | Entry::SoftmaxForwardPartials
+            | Entry::SoftmaxForwardCombine
+            | Entry::SoftmaxVjp
+            | Entry::SoftmaxVjpPartials
+            | Entry::SoftmaxVjpCombine
+            | Entry::NormForward
+            | Entry::NormForwardPartials
+            | Entry::NormForwardCombine
+            | Entry::NormVjpInput
+            | Entry::NormVjpInputPartials
+            | Entry::NormVjpInputCombine
+            | Entry::NormVjpParamsPartials
+            | Entry::NormVjpParamsCombine => &[DType::F32, DType::F64],
             _ => &DType::ALL,
         }
     }
@@ -4732,3 +4796,617 @@ const _: () = {
     assert!(core::mem::align_of::<CScatterPlan>() == 8);
     assert!(core::mem::offset_of!(CScatterPlan, window_dims) == 24);
 };
+
+// --- revision 18: softmax and normalization row families ---------------------
+
+/// Per-block dynamic shared-memory staging threshold in bytes for contiguous
+/// short-row softmax and norm launches; matches `T4A_CUDA_ROW_SHARED_BUDGET`.
+pub const ROW_SHARED_BUDGET: u64 = 32 * 1024;
+/// Default chunk length (elements along the reduced axis) for split long-row
+/// contiguous softmax and norm launches.
+pub const ROW_CHUNK: i64 = 16 * 1024;
+/// Default row-chunk height (rows) for [`Entry::NormVjpParamsPartials`].
+pub const NORM_PARAM_ROW_CHUNK: i64 = 128;
+/// Maximum threads per block for row-family cooperative launches (8 warps).
+pub const ROW_MAX_BLOCK: u32 = 256;
+/// Row-count threshold below which [`select_row_split`] splits long contiguous
+/// rows into [`ROW_CHUNK`]-element chunks.
+pub const ROW_SPLIT_MAX_ROWS: i64 = 64;
+
+/// Execution schedule selected by [`RowShape::inner`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowSchedule {
+    /// `inner == 1`: rows are contiguous; one block cooperates across `axis_len`.
+    Contiguous,
+    /// `inner > 1`: rows are strided by `inner`; threads walk `inner` coalesced.
+    Tiled,
+}
+
+/// Column-major `[inner, axis_len, outer]` view of a tensor reduced along one
+/// axis, with element `(i, j, o)` at `i + inner * (j + axis_len * o)` and row
+/// `(i, o)` at `i + inner * o`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowShape {
+    pub inner: i64,
+    pub axis_len: i64,
+    pub outer: i64,
+}
+
+impl RowShape {
+    /// Build a validated `[inner, axis_len, outer]` view.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NegativeExtent`] when any extent is negative, or
+    /// [`Error::Overflow`] when the row or element product leaves `i64`.
+    pub fn new(inner: i64, axis_len: i64, outer: i64) -> Result<RowShape, Error> {
+        if inner < 0 || axis_len < 0 || outer < 0 {
+            return Err(Error::NegativeExtent);
+        }
+        let shape = RowShape {
+            inner,
+            axis_len,
+            outer,
+        };
+        let _ = shape.rows()?;
+        let _ = shape.element_count()?;
+        Ok(shape)
+    }
+
+    /// Number of rows (`inner * outer`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Overflow`] when the product leaves `i64`.
+    pub fn rows(&self) -> Result<i64, Error> {
+        self.inner.checked_mul(self.outer).ok_or(Error::Overflow)
+    }
+
+    /// Total element count (`inner * axis_len * outer`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Overflow`] when the product leaves `i64`.
+    pub fn element_count(&self) -> Result<i64, Error> {
+        self.inner
+            .checked_mul(self.axis_len)
+            .and_then(|count| count.checked_mul(self.outer))
+            .ok_or(Error::Overflow)
+    }
+
+    /// Whether the view has zero elements.
+    pub const fn is_empty(&self) -> bool {
+        self.inner == 0 || self.axis_len == 0 || self.outer == 0
+    }
+
+    /// Schedule determined by `inner` (`1` = contiguous, `> 1` = tiled).
+    pub const fn schedule(&self) -> RowSchedule {
+        if self.inner == 1 {
+            RowSchedule::Contiguous
+        } else {
+            RowSchedule::Tiled
+        }
+    }
+}
+
+/// Operation flags of the softmax row-family entries (`t4a_cuda_softmax_flags`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SoftmaxFlags {
+    /// Compute `log_softmax` rather than `softmax` (`T4A_CUDA_SOFTMAX_LOG`).
+    pub log: bool,
+    /// Read the optional byte mask (`T4A_CUDA_SOFTMAX_MASKED`).
+    pub masked: bool,
+    /// VJP only (requires `masked`): zero masked `dy` before reducing `dot`
+    /// (`T4A_CUDA_SOFTMAX_MASK_DY`).
+    pub mask_dy: bool,
+}
+
+impl SoftmaxFlags {
+    /// Bitmask value matching `t4a_cuda_softmax_flags` in `abi.cuh`.
+    pub const fn bits(self) -> i32 {
+        (if self.log { 1 << 0 } else { 0 })
+            | (if self.masked { 1 << 1 } else { 0 })
+            | (if self.mask_dy { 1 << 2 } else { 0 })
+    }
+}
+
+/// Operation flags of the normalization row-family entries (`t4a_cuda_norm_flags`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NormFlags {
+    /// Center by the row mean (`layer_norm`) when true, else `rms_norm`
+    /// (`T4A_CUDA_NORM_CENTER`).
+    pub center: bool,
+    /// Apply per-channel `weight` (`T4A_CUDA_NORM_HAS_WEIGHT`).
+    pub has_weight: bool,
+    /// Apply per-channel `bias` (`T4A_CUDA_NORM_HAS_BIAS`).
+    pub has_bias: bool,
+    /// Forward only: write per-row `inv` (and `mean` when `center`)
+    /// (`T4A_CUDA_NORM_EMIT_STATS`).
+    pub emit_stats: bool,
+}
+
+impl NormFlags {
+    /// Bitmask value matching `t4a_cuda_norm_flags` in `abi.cuh`.
+    pub const fn bits(self) -> i32 {
+        (if self.center { 1 << 0 } else { 0 })
+            | (if self.has_weight { 1 << 1 } else { 0 })
+            | (if self.has_bias { 1 << 2 } else { 0 })
+            | (if self.emit_stats { 1 << 3 } else { 0 })
+    }
+}
+
+/// C ABI mirror of `t4a_cuda_mask_map` (revision 18).
+///
+/// Right-aligned broadcast map of the optional byte mask (`0` = masked out,
+/// non-zero = kept):
+/// `offset(i, j, o) = inner_map(i) + j * axis_stride + outer_map(o)`,
+/// where a null table pointer selects linear striding (`i * inner_stride` /
+/// `o * outer_stride`) and a non-null pointer names a device-resident `int64`
+/// lookup table of length `inner` or `outer`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CMaskMap {
+    pub inner_stride: i64,
+    pub axis_stride: i64,
+    pub outer_stride: i64,
+    pub inner_table: *const i64,
+    pub outer_table: *const i64,
+}
+
+impl CMaskMap {
+    /// Linear (non-table) broadcast map.
+    pub const fn linear(inner_stride: i64, axis_stride: i64, outer_stride: i64) -> CMaskMap {
+        CMaskMap {
+            inner_stride,
+            axis_stride,
+            outer_stride,
+            inner_table: core::ptr::null(),
+            outer_table: core::ptr::null(),
+        }
+    }
+
+    /// General map with optional device-resident lookup tables.
+    pub const fn new(
+        inner_stride: i64,
+        axis_stride: i64,
+        outer_stride: i64,
+        inner_table: *const i64,
+        outer_table: *const i64,
+    ) -> CMaskMap {
+        CMaskMap {
+            inner_stride,
+            axis_stride,
+            outer_stride,
+            inner_table,
+            outer_table,
+        }
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<CMaskMap>() == 40);
+    assert!(core::mem::align_of::<CMaskMap>() == 8);
+    assert!(core::mem::offset_of!(CMaskMap, axis_stride) == 8);
+    assert!(core::mem::offset_of!(CMaskMap, outer_stride) == 16);
+    assert!(core::mem::offset_of!(CMaskMap, inner_table) == 24);
+    assert!(core::mem::offset_of!(CMaskMap, outer_table) == 32);
+};
+
+/// Fixed chunking of a contiguous long row (or of rows in parameter VJP).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowSplit {
+    pub chunks: i64,
+    pub chunk_len: i64,
+}
+
+/// Planned two-launch split execution for a long contiguous row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowSplitPlan {
+    pub split: RowSplit,
+    /// Number of elements of the operation's dtype required in `partials`.
+    pub partials_elements: i64,
+    pub partials: Launch,
+    pub combine: Launch,
+}
+
+/// Planned launch(es) for [`Entry::NormVjpParamsPartials`] and
+/// [`Entry::NormVjpParamsCombine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NormParamsPlan {
+    pub split: RowSplit,
+    /// Number of elements of the operation's dtype required per active partial
+    /// buffer (`partials_dw` / `partials_db`). When `split.chunks <= 1`,
+    /// `combine` is `None` and pass 1 writes directly to `dweight` / `dbias`.
+    pub partials_elements: i64,
+    pub partials: Launch,
+    pub combine: Option<Launch>,
+}
+
+fn check_row_shape_and_bytes(shape: RowShape, dtype: DType) -> Result<i64, Error> {
+    if shape.inner < 0 || shape.axis_len < 0 || shape.outer < 0 {
+        return Err(Error::NegativeExtent);
+    }
+    let _ = shape.rows()?;
+    let elements = shape.element_count()?;
+    let _ = bytes(dtype, elements)?;
+    Ok(elements)
+}
+
+fn contiguous_row_block(axis_len: i64) -> u32 {
+    if axis_len <= 32 {
+        32
+    } else if axis_len <= 64 {
+        64
+    } else if axis_len <= 128 {
+        128
+    } else {
+        ROW_MAX_BLOCK
+    }
+}
+
+fn row_grid_from_tasks(tasks: i64) -> Result<u32, Error> {
+    if tasks <= 0 {
+        return Ok(0);
+    }
+    let capped = tasks.min(i64::from(MAX_GRID_X));
+    u32::try_from(capped).map_err(|_| Error::Overflow)
+}
+
+fn plan_row_single(
+    entry: Entry,
+    dtype: DType,
+    shape: RowShape,
+    shared_buffers: u64,
+) -> Result<Launch, Error> {
+    check_dtype(entry, dtype)?;
+    check_row_shape_and_bytes(shape, dtype)?;
+    if shape.is_empty() {
+        return Ok(Launch::EMPTY);
+    }
+    match shape.schedule() {
+        RowSchedule::Contiguous => {
+            let block_x = contiguous_row_block(shape.axis_len);
+            let grid_x = row_grid_from_tasks(shape.outer)?;
+            let row_bytes = u64::try_from(shape.axis_len)
+                .map_err(|_| Error::Overflow)?
+                .checked_mul(dtype.size() as u64)
+                .and_then(|b| b.checked_mul(shared_buffers))
+                .ok_or(Error::Overflow)?;
+            let shared_bytes = if row_bytes <= ROW_SHARED_BUDGET {
+                u32::try_from(row_bytes).map_err(|_| Error::Overflow)?
+            } else {
+                0
+            };
+            Ok(Launch {
+                grid: [grid_x, 1, 1],
+                block: [block_x, 1, 1],
+                shared_bytes,
+                variant: RankVariant::Fast,
+            })
+        }
+        RowSchedule::Tiled => {
+            let blocks_i = i64::from(div_ceil_u32(shape.inner, FLAT_BLOCK)?);
+            let total_tiles = blocks_i.checked_mul(shape.outer).ok_or(Error::Overflow)?;
+            let grid_x = row_grid_from_tasks(total_tiles)?;
+            Ok(Launch {
+                grid: [grid_x, 1, 1],
+                block: [FLAT_BLOCK, 1, 1],
+                shared_bytes: 0,
+                variant: RankVariant::Fast,
+            })
+        }
+    }
+}
+
+fn plan_row_split(
+    partials_entry: Entry,
+    dtype: DType,
+    shape: RowShape,
+    chunk_len: i64,
+    stats_width: i64,
+) -> Result<RowSplitPlan, Error> {
+    check_dtype(partials_entry, dtype)?;
+    check_row_shape_and_bytes(shape, dtype)?;
+    if chunk_len <= 0 {
+        return Err(Error::InvalidSplit);
+    }
+    if shape.is_empty() {
+        return Ok(RowSplitPlan {
+            split: RowSplit {
+                chunks: 0,
+                chunk_len,
+            },
+            partials_elements: 0,
+            partials: Launch::EMPTY,
+            combine: Launch::EMPTY,
+        });
+    }
+    if shape.inner != 1 {
+        return Err(Error::StrategyMismatch);
+    }
+    let chunks = shape
+        .axis_len
+        .checked_add(chunk_len - 1)
+        .ok_or(Error::Overflow)?
+        / chunk_len;
+    if chunks < 2 {
+        return Err(Error::InvalidSplit);
+    }
+    let tasks = shape.outer.checked_mul(chunks).ok_or(Error::Overflow)?;
+    let partials_elements = tasks.checked_mul(stats_width).ok_or(Error::Overflow)?;
+    let _ = bytes(dtype, partials_elements)?;
+    let grid_x = row_grid_from_tasks(tasks)?;
+    let block_x = contiguous_row_block(chunk_len);
+    let launch = Launch {
+        grid: [grid_x, 1, 1],
+        block: [block_x, 1, 1],
+        shared_bytes: 0,
+        variant: RankVariant::Fast,
+    };
+    Ok(RowSplitPlan {
+        split: RowSplit { chunks, chunk_len },
+        partials_elements,
+        partials: launch,
+        combine: launch,
+    })
+}
+
+/// Deterministic shape-only policy for splitting very long contiguous rows.
+///
+/// Returns `Some(RowSplit)` when `shape` is contiguous (`inner == 1`),
+/// `axis_len > ROW_CHUNK` and `outer < ROW_SPLIT_MAX_ROWS`, and `None`
+/// otherwise. Never depends on SM count, so split counts are fixed for
+/// reproducible execution.
+pub fn select_row_split(shape: RowShape) -> Option<RowSplit> {
+    if shape.is_empty()
+        || shape.inner != 1
+        || shape.axis_len <= ROW_CHUNK
+        || shape.outer >= ROW_SPLIT_MAX_ROWS
+    {
+        return None;
+    }
+    let chunks = shape.axis_len.checked_add(ROW_CHUNK - 1)? / ROW_CHUNK;
+    if chunks < 2 {
+        return None;
+    }
+    Some(RowSplit {
+        chunks,
+        chunk_len: ROW_CHUNK,
+    })
+}
+
+/// Plan [`Entry::SoftmaxForward`] (single-launch forward for contiguous or
+/// tiled rows).
+///
+/// # Errors
+///
+/// [`Error::UnsupportedDType`] outside `F32`/`F64`, [`Error::UnsupportedOp`]
+/// if `flags.mask_dy` is set on a forward call, [`Error::NegativeExtent`] or
+/// [`Error::Overflow`] on an invalid shape.
+pub fn plan_softmax_forward(
+    dtype: DType,
+    flags: SoftmaxFlags,
+    shape: RowShape,
+) -> Result<Launch, Error> {
+    if flags.mask_dy {
+        return Err(Error::UnsupportedOp);
+    }
+    plan_row_single(Entry::SoftmaxForward, dtype, shape, 1)
+}
+
+/// Plan [`Entry::SoftmaxForwardPartials`] and [`Entry::SoftmaxForwardCombine`]
+/// for a split long contiguous row (`inner == 1`).
+///
+/// # Errors
+///
+/// Those of [`plan_softmax_forward`], plus [`Error::StrategyMismatch`] when
+/// `shape.inner != 1` (non-empty) and [`Error::InvalidSplit`] when
+/// `chunk_len <= 0` or `axis_len` does not split into at least two chunks.
+pub fn plan_softmax_forward_split(
+    dtype: DType,
+    flags: SoftmaxFlags,
+    shape: RowShape,
+    chunk_len: i64,
+) -> Result<RowSplitPlan, Error> {
+    if flags.mask_dy {
+        return Err(Error::UnsupportedOp);
+    }
+    plan_row_split(Entry::SoftmaxForwardPartials, dtype, shape, chunk_len, 2)
+}
+
+/// Plan [`Entry::SoftmaxVjp`] (single-launch backward for contiguous or tiled
+/// rows).
+///
+/// # Errors
+///
+/// [`Error::UnsupportedDType`] outside `F32`/`F64`, [`Error::UnsupportedOp`]
+/// if `flags.mask_dy` is set without `flags.masked`, [`Error::NegativeExtent`]
+/// or [`Error::Overflow`] on an invalid shape.
+pub fn plan_softmax_vjp(
+    dtype: DType,
+    flags: SoftmaxFlags,
+    shape: RowShape,
+) -> Result<Launch, Error> {
+    if flags.mask_dy && !flags.masked {
+        return Err(Error::UnsupportedOp);
+    }
+    plan_row_single(Entry::SoftmaxVjp, dtype, shape, 2)
+}
+
+/// Plan [`Entry::SoftmaxVjpPartials`] and [`Entry::SoftmaxVjpCombine`] for a
+/// split long contiguous row (`inner == 1`).
+///
+/// # Errors
+///
+/// Those of [`plan_softmax_vjp`], plus [`Error::StrategyMismatch`] when
+/// `shape.inner != 1` (non-empty) and [`Error::InvalidSplit`] when
+/// `chunk_len <= 0` or `axis_len` does not split into at least two chunks.
+pub fn plan_softmax_vjp_split(
+    dtype: DType,
+    flags: SoftmaxFlags,
+    shape: RowShape,
+    chunk_len: i64,
+) -> Result<RowSplitPlan, Error> {
+    if flags.mask_dy && !flags.masked {
+        return Err(Error::UnsupportedOp);
+    }
+    plan_row_split(Entry::SoftmaxVjpPartials, dtype, shape, chunk_len, 1)
+}
+
+/// Plan [`Entry::NormForward`] (single-launch `layer_norm` or `rms_norm`
+/// forward for contiguous or tiled rows).
+///
+/// # Errors
+///
+/// [`Error::UnsupportedDType`] outside `F32`/`F64`, [`Error::NegativeExtent`]
+/// or [`Error::Overflow`] on an invalid shape.
+pub fn plan_norm_forward(
+    dtype: DType,
+    _flags: NormFlags,
+    shape: RowShape,
+) -> Result<Launch, Error> {
+    plan_row_single(Entry::NormForward, dtype, shape, 1)
+}
+
+/// Plan [`Entry::NormForwardPartials`] and [`Entry::NormForwardCombine`] for a
+/// split long contiguous row (`inner == 1`).
+///
+/// # Errors
+///
+/// Those of [`plan_norm_forward`], plus [`Error::StrategyMismatch`] when
+/// `shape.inner != 1` (non-empty) and [`Error::InvalidSplit`] when
+/// `chunk_len <= 0` or `axis_len` does not split into at least two chunks.
+pub fn plan_norm_forward_split(
+    dtype: DType,
+    _flags: NormFlags,
+    shape: RowShape,
+    chunk_len: i64,
+) -> Result<RowSplitPlan, Error> {
+    plan_row_split(Entry::NormForwardPartials, dtype, shape, chunk_len, 2)
+}
+
+/// Plan [`Entry::NormVjpInput`] (single-launch `dx` backward for contiguous or
+/// tiled rows).
+///
+/// # Errors
+///
+/// [`Error::UnsupportedDType`] outside `F32`/`F64`, [`Error::UnsupportedOp`]
+/// if `flags.emit_stats` is set, [`Error::NegativeExtent`] or
+/// [`Error::Overflow`] on an invalid shape.
+pub fn plan_norm_vjp_input(
+    dtype: DType,
+    flags: NormFlags,
+    shape: RowShape,
+) -> Result<Launch, Error> {
+    if flags.emit_stats {
+        return Err(Error::UnsupportedOp);
+    }
+    plan_row_single(Entry::NormVjpInput, dtype, shape, 2)
+}
+
+/// Plan [`Entry::NormVjpInputPartials`] and [`Entry::NormVjpInputCombine`] for
+/// a split long contiguous row (`inner == 1`).
+///
+/// # Errors
+///
+/// Those of [`plan_norm_vjp_input`], plus [`Error::StrategyMismatch`] when
+/// `shape.inner != 1` (non-empty) and [`Error::InvalidSplit`] when
+/// `chunk_len <= 0` or `axis_len` does not split into at least two chunks.
+pub fn plan_norm_vjp_input_split(
+    dtype: DType,
+    flags: NormFlags,
+    shape: RowShape,
+    chunk_len: i64,
+) -> Result<RowSplitPlan, Error> {
+    if flags.emit_stats {
+        return Err(Error::UnsupportedOp);
+    }
+    plan_row_split(Entry::NormVjpInputPartials, dtype, shape, chunk_len, 2)
+}
+
+/// Plan [`Entry::NormVjpParamsPartials`] and, when `row_chunks > 1`,
+/// [`Entry::NormVjpParamsCombine`] to reduce `dweight` and/or `dbias` over
+/// `(inner, outer)`.
+///
+/// For an empty shape (`inner == 0 || axis_len == 0 || outer == 0`), returns
+/// `Launch::EMPTY` with `combine: None`; when `axis_len > 0` and
+/// `inner * outer == 0`, the caller zero-fills `dweight`/`dbias`.
+///
+/// # Errors
+///
+/// [`Error::UnsupportedDType`] outside `F32`/`F64`, [`Error::UnsupportedOp`]
+/// when `flags.emit_stats` is set or neither `flags.has_weight` nor
+/// `flags.has_bias` is set, [`Error::InvalidSplit`] when `chunk_rows <= 0`,
+/// and [`Error::NegativeExtent`] / [`Error::Overflow`] on an invalid shape.
+pub fn plan_norm_vjp_params(
+    dtype: DType,
+    flags: NormFlags,
+    shape: RowShape,
+    chunk_rows: i64,
+) -> Result<NormParamsPlan, Error> {
+    check_dtype(Entry::NormVjpParamsPartials, dtype)?;
+    if flags.emit_stats || !(flags.has_weight || flags.has_bias) {
+        return Err(Error::UnsupportedOp);
+    }
+    check_row_shape_and_bytes(shape, dtype)?;
+    if chunk_rows <= 0 {
+        return Err(Error::InvalidSplit);
+    }
+    if shape.is_empty() {
+        return Ok(NormParamsPlan {
+            split: RowSplit {
+                chunks: 0,
+                chunk_len: chunk_rows,
+            },
+            partials_elements: 0,
+            partials: Launch::EMPTY,
+            combine: None,
+        });
+    }
+    let rows = shape.rows()?;
+    let row_chunks = rows.checked_add(chunk_rows - 1).ok_or(Error::Overflow)? / chunk_rows;
+    let partials_elements = row_chunks
+        .checked_mul(shape.axis_len)
+        .ok_or(Error::Overflow)?;
+    let _ = bytes(dtype, partials_elements)?;
+
+    let partials = match shape.schedule() {
+        RowSchedule::Contiguous => {
+            let blocks_j = i64::from(div_ceil_u32(shape.axis_len, FLAT_BLOCK)?);
+            let tasks = blocks_j.checked_mul(row_chunks).ok_or(Error::Overflow)?;
+            Launch {
+                grid: [row_grid_from_tasks(tasks)?, 1, 1],
+                block: [FLAT_BLOCK, 1, 1],
+                shared_bytes: 0,
+                variant: RankVariant::Fast,
+            }
+        }
+        RowSchedule::Tiled => {
+            let block_x = contiguous_row_block(chunk_rows.min(rows));
+            let tasks = shape
+                .axis_len
+                .checked_mul(row_chunks)
+                .ok_or(Error::Overflow)?;
+            Launch {
+                grid: [row_grid_from_tasks(tasks)?, 1, 1],
+                block: [block_x, 1, 1],
+                shared_bytes: 0,
+                variant: RankVariant::Fast,
+            }
+        }
+    };
+    let combine = if row_chunks > 1 {
+        Some(flat_launch(shape.axis_len)?)
+    } else {
+        None
+    };
+    Ok(NormParamsPlan {
+        split: RowSplit {
+            chunks: row_chunks,
+            chunk_len: chunk_rows,
+        },
+        partials_elements,
+        partials,
+        combine,
+    })
+}

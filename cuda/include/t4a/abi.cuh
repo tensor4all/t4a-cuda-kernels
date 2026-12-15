@@ -16,7 +16,8 @@
 #endif
 
 #define T4A_CUDA_MAX_RANK 25
-#define T4A_CUDA_ABI_REVISION 17
+#define T4A_CUDA_ABI_REVISION 18
+#define T4A_CUDA_ROW_SHARED_BUDGET (32 * 1024)
 
 static_assert(sizeof(int) == 4, "the C ABI requires 32-bit int");
 static_assert(sizeof(long long) == 8, "the C ABI requires 64-bit long long");
@@ -259,6 +260,37 @@ typedef enum {
   T4A_CUDA_STRIDED_BINARY_POW_CHECKED = 10
 } t4a_cuda_strided_binary_op;
 
+// Softmax and normalization row-family flags and mask broadcast map (revision 18).
+// Both families operate on a column-major `[inner, axis_len, outer]` view,
+// where element `(i, j, o)` sits at `i + inner * (j + axis_len * o)` and row
+// `(i, o)` sits at `i + inner * o`.
+typedef enum {
+  T4A_CUDA_SOFTMAX_LOG = 1 << 0,
+  T4A_CUDA_SOFTMAX_MASKED = 1 << 1,
+  T4A_CUDA_SOFTMAX_MASK_DY = 1 << 2
+} t4a_cuda_softmax_flags;
+
+typedef enum {
+  T4A_CUDA_NORM_CENTER = 1 << 0,
+  T4A_CUDA_NORM_HAS_WEIGHT = 1 << 1,
+  T4A_CUDA_NORM_HAS_BIAS = 1 << 2,
+  T4A_CUDA_NORM_EMIT_STATS = 1 << 3
+} t4a_cuda_norm_flags;
+
+// Right-aligned broadcast map of the optional byte mask (`0` = masked out,
+// non-zero = kept) for the softmax family:
+//   offset(i, j, o) = inner_map(i) + j * axis_stride + outer_map(o)
+// where `inner_map(i)` is `inner_table ? inner_table[i] : i * inner_stride`
+// and `outer_map(o)` is `outer_table ? outer_table[o] : o * outer_stride`.
+// Ignored when `T4A_CUDA_SOFTMAX_MASKED` is clear.
+typedef struct {
+  long long inner_stride;
+  long long axis_stride;
+  long long outer_stride;
+  const long long* inner_table;
+  const long long* outer_table;
+} t4a_cuda_mask_map;
+
 // Algorithm configuration of the tiled transpose, selected at runtime.
 typedef struct {
   int tile;
@@ -301,6 +333,18 @@ static_assert(sizeof(t4a_cuda_c32) == 8, "t4a_cuda_c32 ABI size");
 static_assert(alignof(t4a_cuda_c32) == 4, "t4a_cuda_c32 ABI alignment");
 static_assert(sizeof(t4a_cuda_c64) == 16, "t4a_cuda_c64 ABI size");
 static_assert(alignof(t4a_cuda_c64) == 8, "t4a_cuda_c64 ABI alignment");
+static_assert(sizeof(t4a_cuda_mask_map) == 40, "t4a_cuda_mask_map ABI size");
+static_assert(alignof(t4a_cuda_mask_map) == 8, "t4a_cuda_mask_map ABI alignment");
+#if !defined(__CUDACC_RTC__)
+static_assert(__builtin_offsetof(t4a_cuda_mask_map, axis_stride) == 8,
+              "t4a_cuda_mask_map.axis_stride offset");
+static_assert(__builtin_offsetof(t4a_cuda_mask_map, outer_stride) == 16,
+              "t4a_cuda_mask_map.outer_stride offset");
+static_assert(__builtin_offsetof(t4a_cuda_mask_map, inner_table) == 24,
+              "t4a_cuda_mask_map.inner_table offset");
+static_assert(__builtin_offsetof(t4a_cuda_mask_map, outer_table) == 32,
+              "t4a_cuda_mask_map.outer_table offset");
+#endif
 
 // Expands one templated body per supported dtype. Unknown tags are callers'
 // responsibility; the Rust facade rejects them before planning.
@@ -1015,6 +1059,8 @@ struct t4a_cuda_float_limits<float> {
   static constexpr float min_positive = 1.17549435082228750797e-38f;
   static constexpr float epsilon = 1.1920928955078125e-07f;
   static __device__ __forceinline__ float nan() { return __int_as_float(0x7fc00000); }
+  static __device__ __forceinline__ float inf() { return __int_as_float(0x7f800000); }
+  static __device__ __forceinline__ float neg_inf() { return -__int_as_float(0x7f800000); }
 };
 
 template <>
@@ -1023,6 +1069,8 @@ struct t4a_cuda_float_limits<double> {
   static constexpr double min_positive = 2.22507385850720138309e-308;
   static constexpr double epsilon = 2.22044604925031308085e-16;
   static __device__ __forceinline__ double nan() { return __longlong_as_double(0x7ff8000000000000ll); }
+  static __device__ __forceinline__ double inf() { return __longlong_as_double(0x7ff0000000000000ll); }
+  static __device__ __forceinline__ double neg_inf() { return -__longlong_as_double(0x7ff0000000000000ll); }
 };
 
 // |x| without the Abs expression, whose result type cannot be recombined.

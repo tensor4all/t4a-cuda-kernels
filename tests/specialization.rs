@@ -111,14 +111,12 @@ fn same_specialization_reuses_artifact_across_shapes_strides_offsets_and_scalars
     for (layout, span) in &movement_cases {
         let launch = plan_materialize_strided(DType::F64, layout, *span).unwrap();
         movement_grids.push(launch.grid);
-        let len = layout.element_count().unwrap();
         let spec = KernelSpecialization::from_layouts(
             Entry::MaterializeStrided,
             DType::F64,
             &[layout.as_ref()],
             &[],
-        )
-        .with_algorithm(AlgorithmConfig::IndexWidth(IndexWidth::for_flat_len(len)));
+        );
         let key = specialization_artifact_key(&spec, OPTIONS, TARGET, COMPILER).unwrap();
         movement_ids.push(cache.get_or_compile(key));
     }
@@ -127,26 +125,27 @@ fn same_specialization_reuses_artifact_across_shapes_strides_offsets_and_scalars
     assert_eq!(cache.hits, 3);
     assert_ne!(movement_grids[0], movement_grids[1]);
 
-    // 2. Unrolled small-rank layout (rank 3): varying extents, strides and offsets
-    //    at fixed unrolled rank 3 reuses one artifact.
-    let mut unrolled_ids = Vec::new();
-    for (layout, _) in &movement_cases {
-        let spec = KernelSpecialization::from_unrolled_layout(
+    // 2. Fast-path layout POD across ranks 1..=MAX_RANK: the fixed-capacity POD
+    //    carries the rank at run time, so every rank reuses the artifact above.
+    let mut rank_ids = Vec::new();
+    for rank in [1usize, 2, 3, 5, MAX_RANK] {
+        let layout = Layout::compact(&vec![2; rank]).unwrap();
+        let spec = KernelSpecialization::from_layouts(
             Entry::MaterializeStrided,
             DType::F64,
-            layout.as_ref(),
-        )
-        .with_algorithm(AlgorithmConfig::IndexWidth(IndexWidth::Bits32));
-        assert_eq!(spec.small_rank_layout, SmallRankLayout::UnrolledRank(3));
+            &[layout.as_ref()],
+            &[],
+        );
+        assert_eq!(spec.small_rank_layout, SmallRankLayout::ByValueFixedCap);
         let key = spec.artifact_key(OPTIONS, TARGET, COMPILER).unwrap();
-        unrolled_ids.push(cache.get_or_compile(key));
+        rank_ids.push(cache.get_or_compile(key));
     }
-    assert!(unrolled_ids.iter().all(|&id| id == unrolled_ids[0]));
-    assert_eq!(cache.compiles, 2);
-    assert_eq!(cache.hits, 6);
+    assert!(rank_ids.iter().all(|&id| id == movement_ids[0]));
+    assert_eq!(cache.compiles, 1);
+    assert_eq!(cache.hits, 8);
 
     // 3. Tiled transpose: four distinct (M, N, batches, src_offset, batch_stride) tuples
-    //    reuse one artifact at fixed dtype + TransposeConfig + narrow index width.
+    //    reuse one artifact at fixed dtype + TransposeConfig.
     let transpose_cases = [
         (32i64, 48i64, 1i64, 0i64),
         (17, 65, 3, 7),
@@ -178,14 +177,13 @@ fn same_specialization_reuses_artifact_across_shapes_strides_offsets_and_scalars
             .with_axis_map(AxisMap::Permutation(vec![1, 0]))
             .with_algorithm(AlgorithmConfig::TiledTranspose {
                 config: TransposeConfig::DEFAULT,
-                index_width: width,
             });
         let key = spec.artifact_key(OPTIONS, TARGET, COMPILER).unwrap();
         transpose_ids.push(cache.get_or_compile(key));
     }
     assert!(transpose_ids.iter().all(|&id| id == transpose_ids[0]));
-    assert_eq!(cache.compiles, 3);
-    assert_eq!(cache.hits, 9);
+    assert_eq!(cache.compiles, 2);
+    assert_eq!(cache.hits, 11);
     assert_ne!(transpose_grids[0], transpose_grids[3]);
 
     // 4. BroadcastInDim: fixed axis map dims=[0, 2] across four different shapes, strides, offsets.
@@ -236,8 +234,8 @@ fn same_specialization_reuses_artifact_across_shapes_strides_offsets_and_scalars
         broadcast_ids.push(cache.get_or_compile(key));
     }
     assert!(broadcast_ids.iter().all(|&id| id == broadcast_ids[0]));
-    assert_eq!(cache.compiles, 4);
-    assert_eq!(cache.hits, 12);
+    assert_eq!(cache.compiles, 3);
+    assert_eq!(cache.hits, 14);
 
     // 5. Gather: fixed axis maps across four different operand/output shapes, strides,
     //    offsets AND four different runtime `slice_sizes` window extents.
@@ -288,8 +286,8 @@ fn same_specialization_reuses_artifact_across_shapes_strides_offsets_and_scalars
         gather_ids.push(cache.get_or_compile(key));
     }
     assert!(gather_ids.iter().all(|&id| id == gather_ids[0]));
-    assert_eq!(cache.compiles, 5);
-    assert_eq!(cache.hits, 15);
+    assert_eq!(cache.compiles, 4);
+    assert_eq!(cache.hits, 17);
 
     // 6. CombinedStrided (Axpby) & NormForward: varying shapes AND runtime scalars
     //    (`alpha`/`beta`, `eps`) reuse the exact same specialization key.
@@ -319,8 +317,8 @@ fn same_specialization_reuses_artifact_across_shapes_strides_offsets_and_scalars
         axpby_ids.push(cache.get_or_compile(key));
     }
     assert!(axpby_ids.iter().all(|&id| id == axpby_ids[0]));
-    assert_eq!(cache.compiles, 6);
-    assert_eq!(cache.hits, 18);
+    assert_eq!(cache.compiles, 5);
+    assert_eq!(cache.hits, 20);
 
     let norm_flags = NormFlags {
         center: true,
@@ -337,18 +335,14 @@ fn same_specialization_reuses_artifact_across_shapes_strides_offsets_and_scalars
     let mut norm_ids = Vec::new();
     for &(shape, _eps) in &norm_cases {
         let _launch = plan_norm_forward(DType::F32, norm_flags, shape).unwrap();
-        let spec = KernelSpecialization::new(Entry::NormForward, DType::F32).with_algorithm(
-            AlgorithmConfig::Norm {
-                flags: norm_flags,
-                schedule: shape.schedule(),
-            },
-        );
+        let spec = KernelSpecialization::new(Entry::NormForward, DType::F32)
+            .with_algorithm(AlgorithmConfig::Norm { flags: norm_flags });
         let key = spec.artifact_key(OPTIONS, TARGET, COMPILER).unwrap();
         norm_ids.push(cache.get_or_compile(key));
     }
     assert!(norm_ids.iter().all(|&id| id == norm_ids[0]));
-    assert_eq!(cache.compiles, 7);
-    assert_eq!(cache.hits, 21);
+    assert_eq!(cache.compiles, 6);
+    assert_eq!(cache.hits, 23);
 
     // 7. Fused emitter (`t4a_fused_elementwise`): four distinct runtime lengths
     //    reuse the exact same emitted artifact key while `plan_fused` updates the grid.
@@ -370,8 +364,8 @@ fn same_specialization_reuses_artifact_across_shapes_strides_offsets_and_scalars
         fusion_ids.push(cache.get_or_compile(key));
     }
     assert!(fusion_ids.iter().all(|&id| id == fusion_ids[0]));
-    assert_eq!(cache.compiles, 8);
-    assert_eq!(cache.hits, 24);
+    assert_eq!(cache.compiles, 7);
+    assert_eq!(cache.hits, 26);
     assert_ne!(fusion_grids[0], fusion_grids[3]);
 }
 
@@ -486,28 +480,17 @@ fn changed_rank_class_and_unrolled_small_rank_layout_produce_new_key() {
         general_26.artifact_key(OPTIONS, TARGET, COMPILER).unwrap()
     );
 
-    // Distinct unrolled small-rank layout policies each produce a distinct key.
+    // The two layout transports (by-value fixed-capacity POD vs device `_any`
+    // geometry) produce distinct keys; there is no per-rank transport.
     let fixed_cap = KernelSpecialization::new(Entry::MaterializeStrided, DType::F32)
         .with_small_rank_layout(SmallRankLayout::ByValueFixedCap)
-        .artifact_key(OPTIONS, TARGET, COMPILER)
-        .unwrap();
-    let unrolled_2 = KernelSpecialization::new(Entry::MaterializeStrided, DType::F32)
-        .with_small_rank_layout(SmallRankLayout::unrolled(2).unwrap())
-        .artifact_key(OPTIONS, TARGET, COMPILER)
-        .unwrap();
-    let unrolled_3 = KernelSpecialization::new(Entry::MaterializeStrided, DType::F32)
-        .with_small_rank_layout(SmallRankLayout::unrolled(3).unwrap())
         .artifact_key(OPTIONS, TARGET, COMPILER)
         .unwrap();
     let dynamic_any = KernelSpecialization::new(Entry::MaterializeStrided, DType::F32)
         .with_rank_class(RankVariant::General)
         .artifact_key(OPTIONS, TARGET, COMPILER)
         .unwrap();
-
-    let unique: HashSet<ArtifactKey> = [fixed_cap, unrolled_2, unrolled_3, dynamic_any]
-        .into_iter()
-        .collect();
-    assert_eq!(unique.len(), 4);
+    assert_ne!(fixed_cap, dynamic_any);
 }
 
 #[test]
@@ -652,39 +635,24 @@ fn changed_axis_map_produces_new_key() {
 
 #[test]
 fn changed_algorithm_config_produces_new_key() {
-    // TiledTranspose: changing tile, block_rows, padding, vector_width or index_width.
-    let transpose_key = |tile, rows, pad, vec_w, width| {
+    // TiledTranspose: changing tile, block_rows, padding or vector_width.
+    let transpose_key = |tile, rows, pad, vec_w| {
         let config = TransposeConfig::new(tile, rows, pad, vec_w).unwrap();
         KernelSpecialization::new(Entry::TiledTranspose, DType::F32)
-            .with_algorithm(AlgorithmConfig::TiledTranspose {
-                config,
-                index_width: width,
-            })
+            .with_algorithm(AlgorithmConfig::TiledTranspose { config })
             .artifact_key(OPTIONS, TARGET, COMPILER)
             .unwrap()
     };
     let transpose_keys: HashSet<ArtifactKey> = [
-        transpose_key(16, 8, 1, 1, IndexWidth::Bits32),
-        transpose_key(32, 8, 1, 1, IndexWidth::Bits32),
-        transpose_key(16, 4, 1, 1, IndexWidth::Bits32),
-        transpose_key(16, 8, 0, 1, IndexWidth::Bits32),
-        transpose_key(16, 8, 1, 2, IndexWidth::Bits32),
-        transpose_key(16, 8, 1, 1, IndexWidth::Bits64),
+        transpose_key(16, 8, 1, 1),
+        transpose_key(32, 8, 1, 1),
+        transpose_key(16, 4, 1, 1),
+        transpose_key(16, 8, 0, 1),
+        transpose_key(16, 8, 1, 2),
     ]
     .into_iter()
     .collect();
-    assert_eq!(transpose_keys.len(), 6);
-
-    // Strided coordinate-decode IndexWidth.
-    let narrow = KernelSpecialization::new(Entry::MaterializeStrided, DType::F64)
-        .with_algorithm(AlgorithmConfig::IndexWidth(IndexWidth::Bits32))
-        .artifact_key(OPTIONS, TARGET, COMPILER)
-        .unwrap();
-    let wide = KernelSpecialization::new(Entry::MaterializeStrided, DType::F64)
-        .with_algorithm(AlgorithmConfig::IndexWidth(IndexWidth::Bits64))
-        .artifact_key(OPTIONS, TARGET, COMPILER)
-        .unwrap();
-    assert_ne!(narrow, wide);
+    assert_eq!(transpose_keys.len(), 5);
 
     // Reduce op and strategy.
     let reduce_key = |op, strategy| {
@@ -761,7 +729,7 @@ fn changed_algorithm_config_produces_new_key() {
             .unwrap()
     );
 
-    // Softmax and Norm mode flags + schedule.
+    // Softmax and Norm mode flags.
     let sm_base = SoftmaxFlags {
         log: false,
         masked: false,
@@ -773,30 +741,17 @@ fn changed_algorithm_config_produces_new_key() {
     };
     let sm_keys: HashSet<ArtifactKey> = [
         KernelSpecialization::new(Entry::SoftmaxForward, DType::F32)
-            .with_algorithm(AlgorithmConfig::Softmax {
-                flags: sm_base,
-                schedule: RowSchedule::Contiguous,
-            })
+            .with_algorithm(AlgorithmConfig::Softmax { flags: sm_base })
             .artifact_key(OPTIONS, TARGET, COMPILER)
             .unwrap(),
         KernelSpecialization::new(Entry::SoftmaxForward, DType::F32)
-            .with_algorithm(AlgorithmConfig::Softmax {
-                flags: sm_log,
-                schedule: RowSchedule::Contiguous,
-            })
-            .artifact_key(OPTIONS, TARGET, COMPILER)
-            .unwrap(),
-        KernelSpecialization::new(Entry::SoftmaxForward, DType::F32)
-            .with_algorithm(AlgorithmConfig::Softmax {
-                flags: sm_base,
-                schedule: RowSchedule::Tiled,
-            })
+            .with_algorithm(AlgorithmConfig::Softmax { flags: sm_log })
             .artifact_key(OPTIONS, TARGET, COMPILER)
             .unwrap(),
     ]
     .into_iter()
     .collect();
-    assert_eq!(sm_keys.len(), 3);
+    assert_eq!(sm_keys.len(), 2);
 
     let norm_layer = NormFlags {
         center: true,
@@ -810,17 +765,11 @@ fn changed_algorithm_config_produces_new_key() {
     };
     assert_ne!(
         KernelSpecialization::new(Entry::NormForward, DType::F32)
-            .with_algorithm(AlgorithmConfig::Norm {
-                flags: norm_layer,
-                schedule: RowSchedule::Contiguous,
-            })
+            .with_algorithm(AlgorithmConfig::Norm { flags: norm_layer })
             .artifact_key(OPTIONS, TARGET, COMPILER)
             .unwrap(),
         KernelSpecialization::new(Entry::NormForward, DType::F32)
-            .with_algorithm(AlgorithmConfig::Norm {
-                flags: norm_rms,
-                schedule: RowSchedule::Contiguous,
-            })
+            .with_algorithm(AlgorithmConfig::Norm { flags: norm_rms })
             .artifact_key(OPTIONS, TARGET, COMPILER)
             .unwrap()
     );
@@ -954,12 +903,12 @@ fn specialization_validation_rejects_invalid_attributes() {
         KernelSpecialization::new(Entry::Add, DType::Bool).validate(),
         Err(Error::UnsupportedDType)
     );
-    // Identical Convert pair.
+    // Identical Convert pair is a dtype error (the copy belongs to CopyExact).
     assert_eq!(
         KernelSpecialization::new(Entry::Convert, DType::F32)
             .with_secondary_dtype(DType::F32)
             .validate(),
-        Err(Error::ShapeMismatch)
+        Err(Error::UnsupportedDType)
     );
     // Invalid Gather index dtype.
     assert_eq!(
@@ -988,21 +937,10 @@ fn specialization_validation_rejects_invalid_attributes() {
             .validate(),
         Err(Error::UnsupportedOp)
     );
-    // Unrolled rank above MAX_RANK.
-    assert_eq!(
-        SmallRankLayout::unrolled(MAX_RANK as u32 + 1),
-        Err(Error::RankOutOfRange)
-    );
-    assert_eq!(
-        KernelSpecialization::new(Entry::MaterializeStrided, DType::F32)
-            .with_small_rank_layout(SmallRankLayout::UnrolledRank(MAX_RANK as u32 + 1))
-            .validate(),
-        Err(Error::RankOutOfRange)
-    );
     // Layout policy on a flat entry that takes no layout POD.
     assert_eq!(
         KernelSpecialization::new(Entry::Add, DType::F32)
-            .with_small_rank_layout(SmallRankLayout::UnrolledRank(2))
+            .with_small_rank_layout(SmallRankLayout::ByValueFixedCap)
             .validate(),
         Err(Error::UnsupportedOp)
     );
@@ -1062,7 +1000,6 @@ fn specialization_validation_rejects_invalid_attributes() {
         KernelSpecialization::new(Entry::Add, DType::F32)
             .with_algorithm(AlgorithmConfig::TiledTranspose {
                 config: TransposeConfig::DEFAULT,
-                index_width: IndexWidth::Bits32,
             })
             .validate(),
         Err(Error::UnsupportedOp)
@@ -1084,7 +1021,6 @@ fn specialization_validation_rejects_invalid_attributes() {
                     masked: false,
                     mask_dy: true,
                 },
-                schedule: RowSchedule::Contiguous,
             })
             .validate(),
         Err(Error::UnsupportedOp)
@@ -1119,6 +1055,96 @@ fn index_width_guards_match_narrow_boundaries() {
         IndexWidth::for_tiled_transpose(i64::from(i32::MAX), 4, 1, 2, 2),
         IndexWidth::Bits64
     );
+}
+
+/// Issue #83: the index width and the row schedule are chosen at launch from
+/// runtime sizes inside one symbol, and the fast-path rank is a runtime POD field.
+/// Calls on either side of each line must reuse one compiled variant.
+#[test]
+fn runtime_selected_choices_reuse_one_compiled_variant() {
+    let mut cache = ArtifactCache::default();
+
+    // Strided movement: `len` below and above 2^31 crosses the narrow/wide decode
+    // line (`t4a_cuda_decode_fits_narrow`), at rank 1 and rank 3 (rank crosses too).
+    let narrow_len = i64::from(i32::MAX);
+    let wide_len = i64::from(i32::MAX) + 1;
+    assert_eq!(IndexWidth::for_flat_len(narrow_len), IndexWidth::Bits32);
+    assert_eq!(IndexWidth::for_flat_len(wide_len), IndexWidth::Bits64);
+    let movement_layouts = [
+        Layout::compact(&[narrow_len]).unwrap(),
+        Layout::compact(&[wide_len]).unwrap(),
+        Layout::compact(&[1, narrow_len, 1]).unwrap(),
+        Layout::compact(&[2, 1i64 << 30, 2]).unwrap(),
+    ];
+    let mut movement_ids = Vec::new();
+    for layout in &movement_layouts {
+        let spec = KernelSpecialization::from_layouts(
+            Entry::MaterializeStrided,
+            DType::F32,
+            &[layout.as_ref()],
+            &[],
+        );
+        movement_ids
+            .push(cache.get_or_compile(spec.artifact_key(OPTIONS, TARGET, COMPILER).unwrap()));
+    }
+    assert!(movement_ids.iter().all(|&id| id == movement_ids[0]));
+
+    // Tiled transpose: one narrow and one wide launch share the key.
+    assert_eq!(
+        IndexWidth::for_tiled_transpose(0, 1024, 4, 32, 32),
+        IndexWidth::Bits32
+    );
+    assert_eq!(
+        IndexWidth::for_tiled_transpose(i64::from(i32::MAX), 4, 1, 2, 2),
+        IndexWidth::Bits64
+    );
+    let transpose = KernelSpecialization::new(Entry::TiledTranspose, DType::F32)
+        .with_axis_map(AxisMap::Permutation(vec![1, 0]))
+        .with_algorithm(AlgorithmConfig::TiledTranspose {
+            config: TransposeConfig::DEFAULT,
+        });
+    let transpose_key = transpose.artifact_key(OPTIONS, TARGET, COMPILER).unwrap();
+    let transpose_id = cache.get_or_compile(transpose_key.clone());
+    assert_eq!(cache.get_or_compile(transpose_key), transpose_id);
+
+    // Row families: `inner = 1` (contiguous schedule) and `inner = 4` (tiled).
+    let contiguous = RowShape::new(1, 64, 8).unwrap();
+    let tiled = RowShape::new(4, 64, 8).unwrap();
+    assert_eq!(contiguous.schedule(), RowSchedule::Contiguous);
+    assert_eq!(tiled.schedule(), RowSchedule::Tiled);
+    let norm_flags = NormFlags {
+        center: true,
+        has_weight: true,
+        has_bias: true,
+        emit_stats: false,
+    };
+    let softmax_flags = SoftmaxFlags {
+        log: false,
+        masked: false,
+        mask_dy: false,
+    };
+    let mut norm_ids = Vec::new();
+    let mut softmax_ids = Vec::new();
+    for shape in [contiguous, tiled] {
+        // Both schedules plan a launch of the same entry; the key ignores `inner`.
+        plan_norm_forward(DType::F32, norm_flags, shape).unwrap();
+        let norm = KernelSpecialization::new(Entry::NormForward, DType::F32)
+            .with_algorithm(AlgorithmConfig::Norm { flags: norm_flags });
+        norm_ids.push(cache.get_or_compile(norm.artifact_key(OPTIONS, TARGET, COMPILER).unwrap()));
+        let softmax = KernelSpecialization::new(Entry::SoftmaxForward, DType::F32).with_algorithm(
+            AlgorithmConfig::Softmax {
+                flags: softmax_flags,
+            },
+        );
+        softmax_ids
+            .push(cache.get_or_compile(softmax.artifact_key(OPTIONS, TARGET, COMPILER).unwrap()));
+    }
+    assert_eq!(norm_ids[0], norm_ids[1]);
+    assert_eq!(softmax_ids[0], softmax_ids[1]);
+
+    // Movement, transpose, norm and softmax: four compiled variants in total.
+    assert_eq!(cache.compiles, 4);
+    assert_eq!(cache.hits, 3 + 1 + 1 + 1);
 }
 
 /// Extract the parameter list of `extern "C" __global__ ... <symbol>(...)` from a `.cu` source.

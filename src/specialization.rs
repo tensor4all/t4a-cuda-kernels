@@ -4,24 +4,31 @@
 //! `docs/design/cubecl-performance-parity.md` §1 and `docs/abi/c-kernel-abi.md`:
 //!
 //! - **Compiled parameters** ([`CompiledParameter`]): dtype, rank class, axis map,
-//!   algorithm configuration and unrolled small-rank layout policy. These may
+//!   algorithm configuration and small-rank layout transport. These may
 //!   specialize compiled code and enter compilation/specialization artifact keys.
+//!   A compiled parameter is a compile-time class chosen by the caller, never a
+//!   value derived from runtime sizes, strides or offsets.
 //! - **Runtime values** ([`RuntimeParameter`]): sizes (extents, counts, lengths,
 //!   window/chunk sizes), strides, offsets (base offsets, starts, padding,
 //!   concatenation offsets, diagonal `k`) and ordinary numerical scalars (plus
 //!   buffer pointers). These are launch arguments only and never enter emitted
 //!   constants or artifact keys.
 //!
+//! Choices the CUDA makes at launch from runtime values inside one symbol stay
+//! out of the key: the 32-/64-bit index width ([`IndexWidth`]), the contiguous
+//! vs tiled row schedule ([`crate::RowSchedule`]) and the concrete rank of a
+//! fast-path layout POD. Calls on either side of those lines run the same
+//! compiled module and get the same key.
+//!
 //! WebGPU/Metal `*_comptime_layout_kernel` baked-layout twins are deliberately
 //! excluded from the CUDA ABI: [`SmallRankLayout`] classifies layout transport
-//! and rank bounds only, never concrete extents, strides or offsets.
+//! only, never a concrete rank, extents, strides or offsets.
 
 use crate::fusion::{push_field, push_text};
 use crate::{
     source, ArtifactKey, BinaryOp, CompareOp, DType, Entry, Error, GatherPlan, LayoutRef,
-    NormFlags, RankVariant, ReduceOp, ReduceStrategy, RowSchedule, ScalarSide, ScatterPlan,
-    SoftmaxFlags, StridedBinaryOp, StridedOp, TileAxes, TransposeConfig, UnaryOp, ABI_REVISION,
-    MAX_RANK,
+    NormFlags, RankVariant, ReduceOp, ReduceStrategy, ScalarSide, ScatterPlan, SoftmaxFlags,
+    StridedBinaryOp, StridedOp, TileAxes, TransposeConfig, UnaryOp, ABI_REVISION, MAX_RANK,
 };
 
 const SPECIALIZATION_KEY_DOMAIN: &str = "t4a_cuda_specialization";
@@ -40,13 +47,14 @@ pub enum CompiledParameter {
     /// concatenation axis, or static slice steps (distinct from tensor strides).
     AxisMap,
     /// Algorithm/variant configuration: tile/block-rows/padding/vector width
-    /// (`TransposeConfig`), index arithmetic width (32-bit vs 64-bit), op/mode/strategy/flag
-    /// tags, or fused-expression op graph / arity / output count.
+    /// (`TransposeConfig`), op/mode/strategy/flag tags, or fused-expression op
+    /// graph / arity / output count. Excludes the index width and the row
+    /// schedule, which the CUDA derives from runtime sizes at launch.
     AlgorithmConfig,
-    /// Unrolled small-rank layout policy: fixed-capacity (`MAX_RANK`) by-value POD
-    /// layout transport (optionally bound to a validated small rank `<= MAX_RANK`)
-    /// versus device-resident dynamic-rank `_any` transport. Carries no concrete
-    /// extents, strides or offsets.
+    /// Small-rank layout transport: fixed-capacity (`MAX_RANK`) by-value POD
+    /// layout transport versus device-resident dynamic-rank `_any` transport.
+    /// Carries no concrete rank, extents, strides or offsets: the fast path walks
+    /// the POD's runtime rank, so every rank `<= MAX_RANK` shares one variant.
     UnrolledSmallRankLayout,
 }
 
@@ -176,15 +184,15 @@ pub const PARAMETER_TABLE: &[ParameterRecord] = &[
         name: "algorithm_config",
         boundary: ParameterBoundary::Compiled(CompiledParameter::AlgorithmConfig),
         enters_artifact_key: true,
-        abi_examples: "TransposeConfig, IndexWidth (32/64-bit), ReduceOp/ReduceStrategy, UnaryOp, BinaryOp/ScalarSide, CompareOp, StridedOp, StridedBinaryOp, SoftmaxFlags/NormFlags + RowSchedule, FusionPlan op graph",
-        treatment: "Compiled specialization parameter: selects algorithm/template/mode variant and enters artifact key; runtime split chunk counts stay runtime.",
+        abi_examples: "TransposeConfig, ReduceOp/ReduceStrategy, UnaryOp, BinaryOp/ScalarSide, CompareOp, StridedOp, StridedBinaryOp, SoftmaxFlags/NormFlags, FusionPlan op graph",
+        treatment: "Compiled specialization parameter: selects algorithm/template/mode variant and enters artifact key; runtime split chunk counts, the 32/64-bit index width and the contiguous/tiled RowSchedule are chosen at launch from runtime sizes and stay out of the key.",
     },
     ParameterRecord {
         name: "unrolled_small_rank_layout",
         boundary: ParameterBoundary::Compiled(CompiledParameter::UnrolledSmallRankLayout),
         enters_artifact_key: true,
-        abi_examples: "SmallRankLayout::{None, ByValueFixedCap, UnrolledRank(r <= MAX_RANK), DeviceDynamicRank}",
-        treatment: "Compiled specialization parameter: classifies by-value POD / validated small-rank unroll policy vs device _any layout; never bakes concrete extents/strides/offsets (WebGPU/Metal *_comptime_layout_kernel excluded).",
+        abi_examples: "SmallRankLayout::{None, ByValueFixedCap, DeviceDynamicRank}",
+        treatment: "Compiled specialization parameter: classifies by-value fixed-capacity POD vs device _any layout; rank stays a runtime POD field, and concrete extents/strides/offsets are never baked (WebGPU/Metal *_comptime_layout_kernel excluded).",
     },
     ParameterRecord {
         name: "size",
@@ -301,10 +309,16 @@ pub fn entry_classification(entry: Entry) -> EntryClassification {
     }
 }
 
-/// Small-rank layout transport and unrolling policy.
+/// Small-rank layout transport.
 ///
-/// Classifies how layout metadata is carried and iterated without ever baking
-/// concrete extents, strides or offsets into compiled code.
+/// Classifies how layout metadata is carried without ever baking a concrete
+/// rank, extents, strides or offsets into compiled code. There is no per-rank
+/// variant: the fast symbols take one fixed-capacity `t4a_cuda_layout` POD whose
+/// `rank` field is read at run time: `t4a_cuda_decode` (`cuda/include/t4a/abi.cuh`)
+/// unrolls to the fixed cap `T4A_CUDA_MAX_RANK` and breaks at the runtime rank,
+/// and the other axis walks (`cuda/src/movement.cu`, `gather_scatter.cu`,
+/// `diagonal.cu`, `window.cu`) are runtime-bounded `#pragma unroll 1` loops. A
+/// rank-2 and a rank-3 call of the same fast symbol run the same compiled code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SmallRankLayout {
     /// Entry takes no per-axis layout descriptor (flat 1D or `[inner, axis_len, outer]` row view).
@@ -312,10 +326,6 @@ pub enum SmallRankLayout {
     /// By-value fixed-capacity POD (`t4a_cuda_layout`, cap [`MAX_RANK`]) with runtime
     /// rank `<= MAX_RANK` and no device metadata upload.
     ByValueFixedCap,
-    /// By-value fixed-capacity POD specialized to one validated small rank (`0..=MAX_RANK`)
-    /// for unrolled axis loops; carries the rank only, never concrete extents, strides
-    /// or offsets.
-    UnrolledRank(u32),
     /// Device-resident pointer-geometry POD (`t4a_cuda_layout_any`) for arbitrary runtime
     /// rank ([`RankVariant::General`]).
     DeviceDynamicRank,
@@ -337,34 +347,24 @@ impl SmallRankLayout {
         }
     }
 
-    /// Build a validated [`SmallRankLayout::UnrolledRank`] bounded by [`MAX_RANK`].
-    ///
-    /// # Errors
-    ///
-    /// [`Error::RankOutOfRange`] when `rank as usize > MAX_RANK`.
-    pub fn unrolled(rank: u32) -> Result<SmallRankLayout, Error> {
-        if rank as usize > MAX_RANK {
-            return Err(Error::RankOutOfRange);
-        }
-        Ok(SmallRankLayout::UnrolledRank(rank))
-    }
-
     fn encode(&self, material: &mut Vec<u8>) {
         match *self {
             SmallRankLayout::None => push_field(material, &[0]),
             SmallRankLayout::ByValueFixedCap => push_field(material, &[1]),
-            SmallRankLayout::UnrolledRank(rank) => {
-                let mut bytes = [0u8; 5];
-                bytes[0] = 2;
-                bytes[1..].copy_from_slice(&rank.to_le_bytes());
-                push_field(material, &bytes);
-            }
             SmallRankLayout::DeviceDynamicRank => push_field(material, &[3]),
         }
     }
 }
 
-/// Index/quotient arithmetic width selected for a compiled variant.
+/// Index/quotient arithmetic width the CUDA selects at launch.
+///
+/// This is a runtime decision, not a compiled parameter: each entry that has a
+/// narrow body picks it inside one exported symbol from its runtime sizes and
+/// offsets (`t4a_cuda_decode_fits_narrow(len)` in the strided movement entries
+/// and the `narrow` guard of `t4a_cuda_tiled_transpose`, both in
+/// `cuda/src/movement.cu`). It therefore never enters a [`KernelSpecialization`]
+/// or an artifact key; these selectors only mirror the device guards so callers
+/// and tests can predict which body runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IndexWidth {
     /// 32-bit quotient/index arithmetic over a proved signed-32-bit range.
@@ -419,13 +419,6 @@ impl IndexWidth {
                 _ => IndexWidth::Bits64,
             },
             None => IndexWidth::Bits64,
-        }
-    }
-
-    const fn tag(self) -> u8 {
-        match self {
-            IndexWidth::Bits32 => 32,
-            IndexWidth::Bits64 => 64,
         }
     }
 }
@@ -646,13 +639,9 @@ pub enum AlgorithmConfig {
     /// Default single-algorithm entry with no extra variant selection.
     #[default]
     Default,
-    /// [`Entry::TiledTranspose`] tile configuration and index width.
-    TiledTranspose {
-        config: TransposeConfig,
-        index_width: IndexWidth,
-    },
-    /// Narrow (32-bit quotient) vs wide (64-bit) strided coordinate decoder.
-    IndexWidth(IndexWidth),
+    /// [`Entry::TiledTranspose`] tile configuration (excluding the 32/64-bit
+    /// index width, which the symbol selects at launch from runtime sizes).
+    TiledTranspose { config: TransposeConfig },
     /// Reduction operation and strategy (excluding runtime split chunk counts).
     Reduce {
         op: ReduceOp,
@@ -668,16 +657,18 @@ pub enum AlgorithmConfig {
     CombinedStrided(StridedOp),
     /// Layout-taking strided or tiled binary operation tag.
     StridedBinary(StridedBinaryOp),
-    /// Softmax row-family mode flags and schedule (excluding row extents and mask strides).
-    Softmax {
-        flags: SoftmaxFlags,
-        schedule: RowSchedule,
-    },
-    /// Normalization row-family mode flags and schedule (excluding `eps` and row extents).
-    Norm {
-        flags: NormFlags,
-        schedule: RowSchedule,
-    },
+    /// Softmax row-family mode flags (excluding row extents and mask strides).
+    ///
+    /// The contiguous vs tiled [`crate::RowSchedule`] is not part of the key: it
+    /// follows from the runtime `inner` extent, and every row-family symbol
+    /// branches on `inner == 1` at launch (`cuda/src/softmax.cu`).
+    Softmax { flags: SoftmaxFlags },
+    /// Normalization row-family mode flags (excluding `eps` and row extents).
+    ///
+    /// As for [`AlgorithmConfig::Softmax`], the row schedule is chosen inside the
+    /// symbol from the runtime `inner` extent (`cuda/src/norm.cu`) and stays out
+    /// of the key.
+    Norm { flags: NormFlags },
 }
 
 impl AlgorithmConfig {
@@ -691,20 +682,6 @@ impl AlgorithmConfig {
             AlgorithmConfig::Default => Ok(()),
             AlgorithmConfig::TiledTranspose { .. } => {
                 if entry == Entry::TiledTranspose {
-                    Ok(())
-                } else {
-                    Err(Error::UnsupportedOp)
-                }
-            }
-            AlgorithmConfig::IndexWidth(_) => {
-                if matches!(
-                    entry,
-                    Entry::FillZeroView
-                        | Entry::MaterializeStrided
-                        | Entry::ContiguousToView
-                        | Entry::StridedToStrided
-                        | Entry::TiledTranspose
-                ) {
                     Ok(())
                 } else {
                     Err(Error::UnsupportedOp)
@@ -798,19 +775,12 @@ impl AlgorithmConfig {
     fn encode(self, material: &mut Vec<u8>) {
         match self {
             AlgorithmConfig::Default => push_field(material, &[0]),
-            AlgorithmConfig::TiledTranspose {
-                config,
-                index_width,
-            } => {
+            AlgorithmConfig::TiledTranspose { config } => {
                 push_field(material, &[1]);
                 push_field(material, &config.tile().to_le_bytes());
                 push_field(material, &config.block_rows().to_le_bytes());
                 push_field(material, &config.padding().to_le_bytes());
                 push_field(material, &config.vector_width().to_le_bytes());
-                push_field(material, &[index_width.tag()]);
-            }
-            AlgorithmConfig::IndexWidth(width) => {
-                push_field(material, &[2, width.tag()]);
             }
             AlgorithmConfig::Reduce { op, strategy } => {
                 push_field(material, &[3]);
@@ -838,15 +808,13 @@ impl AlgorithmConfig {
                 push_field(material, &[8]);
                 push_field(material, &op.tag().to_le_bytes());
             }
-            AlgorithmConfig::Softmax { flags, schedule } => {
+            AlgorithmConfig::Softmax { flags } => {
                 push_field(material, &[9]);
                 push_field(material, &flags.bits().to_le_bytes());
-                push_field(material, &[schedule_tag(schedule)]);
             }
-            AlgorithmConfig::Norm { flags, schedule } => {
+            AlgorithmConfig::Norm { flags } => {
                 push_field(material, &[10]);
                 push_field(material, &flags.bits().to_le_bytes());
-                push_field(material, &[schedule_tag(schedule)]);
             }
         }
     }
@@ -915,33 +883,6 @@ impl KernelSpecialization {
         }
     }
 
-    /// Build a specialization from a single concrete layout, projecting only its
-    /// validated rank into [`SmallRankLayout::UnrolledRank`] (when `rank <= MAX_RANK`)
-    /// or [`SmallRankLayout::DeviceDynamicRank`] (when `rank > MAX_RANK`).
-    ///
-    /// Concrete extents, strides and offsets are discarded.
-    pub fn from_unrolled_layout(
-        entry: Entry,
-        dtype: DType,
-        layout: LayoutRef<'_>,
-    ) -> KernelSpecialization {
-        let rank = layout.rank();
-        let rank_class = RankVariant::of(rank as usize);
-        let small_rank_layout = match rank_class {
-            RankVariant::Fast => SmallRankLayout::UnrolledRank(rank),
-            RankVariant::General => SmallRankLayout::DeviceDynamicRank,
-        };
-        KernelSpecialization {
-            entry,
-            dtype,
-            secondary_dtype: None,
-            rank_class,
-            small_rank_layout,
-            axis_map: AxisMap::None,
-            algorithm: AlgorithmConfig::Default,
-        }
-    }
-
     /// Set the secondary dtype (e.g. source dtype for `Convert`/`Unary` or index dtype).
     pub fn with_secondary_dtype(mut self, dtype: DType) -> Self {
         self.secondary_dtype = Some(dtype);
@@ -986,8 +927,10 @@ impl KernelSpecialization {
         if let Some(secondary) = self.secondary_dtype {
             match self.entry {
                 Entry::Convert => {
+                    // An identity pair is a dtype error: the same-dtype copy
+                    // belongs to `Entry::CopyExact`.
                     if secondary == self.dtype {
-                        return Err(Error::ShapeMismatch);
+                        return Err(Error::UnsupportedDType);
                     }
                 }
                 Entry::Gather
@@ -1022,14 +965,6 @@ impl KernelSpecialization {
                 }
             }
             SmallRankLayout::ByValueFixedCap => {
-                if self.rank_class != RankVariant::Fast || !info.uses_unrolled_small_rank_layout {
-                    return Err(Error::UnsupportedOp);
-                }
-            }
-            SmallRankLayout::UnrolledRank(rank) => {
-                if rank as usize > MAX_RANK {
-                    return Err(Error::RankOutOfRange);
-                }
                 if self.rank_class != RankVariant::Fast || !info.uses_unrolled_small_rank_layout {
                     return Err(Error::UnsupportedOp);
                 }
@@ -1167,12 +1102,5 @@ const fn rank_variant_tag(variant: RankVariant) -> u8 {
     match variant {
         RankVariant::Fast => 0,
         RankVariant::General => 1,
-    }
-}
-
-const fn schedule_tag(schedule: RowSchedule) -> u8 {
-    match schedule {
-        RowSchedule::Contiguous => 0,
-        RowSchedule::Tiled => 1,
     }
 }

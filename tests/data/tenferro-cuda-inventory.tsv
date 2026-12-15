@@ -25,8 +25,8 @@ column_norms_c64	entry	rank_revealing_qr.rs	128	column_norms	two-norm per column
 column_norms_real	entry	rank_revealing_qr.rs	32	column_norms	two-norm per column
 compare_float_bool	entry	elementwise.rs	682	compare	ordered comparison
 compare_int_bool	entry	elementwise.rs	704	compare	integer comparison
-complex32_magnitude	entry	kernels.rs	104	unary	ABS on complex
-complex64_magnitude	entry	kernels.rs	111	unary	ABS on complex
+complex32_magnitude	entry	kernels.rs	104	unary	excluded as separate linalg entry (unused in baseline); covered by unary ABS on C32->F32
+complex64_magnitude	entry	kernels.rs	111	unary	excluded as separate linalg entry (unused in baseline); covered by unary ABS on C64->F64
 concatenate_copy_kernel	entry	structural.rs	570	concatenate_copy	axis offset
 conj_complex	entry	elementwise.rs	750	unary	CONJ
 contiguous_to_view_kernel	entry	structural.rs	284	contiguous_to_view	strided scatter
@@ -51,7 +51,7 @@ convert_numeric_to_complex_raw	entry	structural.rs	383	convert	one of the 42 cas
 copy_bool_kernel	entry	structural.rs	63	copy_exact	bool byte copy
 cos_float	macro_entry	elementwise.rs	456	unary	one unary op tag
 div_complex_parts	entry	elementwise.rs	803	binary	scale-robust complex division
-div_float	macro_entry	elementwise.rs	208	binary	elementwise division
+div_float	macro_entry	elementwise.rs	208	div	elementwise float division
 div_int_checked	entry	elementwise.rs	401	binary	checked integer division
 dynamic_slice_kernel	entry	indexing.rs	193	dynamic_slice	device-resident starts
 embed_diagonal_copy_kernel	entry	diagonal.rs	33	embed_diagonal_copy	diagonal embedding
@@ -77,7 +77,7 @@ log_float	macro_entry	elementwise.rs	454	unary	one unary op tag
 lu_apply_pivots	entry	kernels.rs	441	lu_apply_pivots	pivot application
 lu_extract_outputs	entry	kernels.rs	344	lu_extract_outputs	P, L, U and parity extraction
 lu_parity	entry	kernels.rs	419	lu_parity	pivot parity
-materialize_strided_comptime_layout_kernel	entry	structural.rs	133	materialize_strided	strided gather with a compiled layout
+materialize_strided_comptime_layout_kernel	entry	structural.rs	133	materialize_strided	excluded (WebGPU/Metal baked-layout twin); CUDA uses runtime-layout materialize_strided
 materialize_strided_kernel	entry	structural.rs	102	materialize_strided	strided gather
 matrix_adjoint_complex	entry	kernels.rs	92	matrix_adjoint	batched conjugate adjoint
 matrix_adjoint_real	entry	kernels.rs	80	matrix_adjoint	batched adjoint
@@ -140,7 +140,7 @@ reflector_c64	entry	rank_revealing_qr.rs	394	reflector	Householder reflector
 reflector_real	entry	rank_revealing_qr.rs	265	reflector	Householder reflector
 rem_float	entry	elementwise.rs	419	binary	fmod
 rem_int_checked	entry	elementwise.rs	428	binary	checked remainder
-reverse_kernel	entry	structural.rs	547	materialize_strided	reversed layout: stride negated and offset rebased
+reverse_kernel	entry	structural.rs	547	materialize_strided	excluded as dedicated entry; expressed as reversed layout (negated stride, rebased offset)
 rsqrt_float	entry	elementwise.rs	460	unary	one unary op tag
 scalar_div_float	macro_entry	elementwise.rs	254	binary	DIV with a scalar rhs
 scalar_div_int_checked	entry	elementwise.rs	332	binary	checked scalar division
@@ -169,7 +169,7 @@ sub_float	macro_entry	elementwise.rs	204	sub	elementwise sub
 sub_int	entry	elementwise.rs	217	sub	wrapping sub
 swap_columns	entry	rank_revealing_qr.rs	232	swap_columns	column swap
 tanh_float	macro_entry	elementwise.rs	457	unary	one unary op tag
-tiled_transpose_comptime_layout_kernel	entry	structural.rs	227	tiled_transpose	rank-2 tile config with a compiled layout
+tiled_transpose_comptime_layout_kernel	entry	structural.rs	227	tiled_transpose	excluded (WebGPU/Metal baked-layout twin); CUDA uses runtime-layout tiled_transpose
 tiled_transpose_kernel	entry	structural.rs	164	tiled_transpose	rank-2 tile config
 tril_kernel	entry	diagonal.rs	61	tril	lower triangle
 triu_kernel	entry	diagonal.rs	75	triu	upper triangle

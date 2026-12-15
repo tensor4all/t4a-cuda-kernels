@@ -42,6 +42,13 @@ const GUARD: usize = 13;
 /// block, and a large flat domain.
 const EXTENTS: [i64; 3] = [1, 513, 65536];
 
+/// Recorded counter value (t4a-cuda-kernels#76): one fixed specialization costs
+/// exactly one NVRTC compile, however many runtime layouts (here four extents) it
+/// then serves. It is counted at this consumer's `compile_ptx_with_opts` call site,
+/// which reaches NVRTC directly, so the disabled baseline compile-count assertion is
+/// not involved.
+const NVRTC_COMPILES_PER_ARTIFACT: usize = 1;
+
 thread_local! {
     static NVRTC_CALLS: Cell<usize> = const { Cell::new(0) };
     static MODULE_LOADS: Cell<usize> = const { Cell::new(0) };
@@ -1441,6 +1448,11 @@ fn prepare_and_cache_counters_hold_across_extents_options_and_archs() {
         let (key, function) = consumer.prepare(&emitted, &opts);
         assert_eq!(key, key0, "len {len} changed the artifact key");
         assert_eq!(function, function0, "len {len} reloaded the module");
+        assert_eq!(
+            nvrtc_calls(),
+            compiles + NVRTC_COMPILES_PER_ARTIFACT,
+            "len {len} must reuse the one NVRTC compile"
+        );
         let inputs = narrow(&real_main_inputs(len));
         let rows = run_rows(&consumer, function, DType::F32, &inputs, 2, len);
         assert_eq!(
@@ -1455,7 +1467,7 @@ fn prepare_and_cache_counters_hold_across_extents_options_and_archs() {
     }
     assert_eq!(
         nvrtc_calls(),
-        compiles + 1,
+        compiles + NVRTC_COMPILES_PER_ARTIFACT,
         "one artifact key must cost exactly one NVRTC compile"
     );
     assert_eq!(
@@ -1476,7 +1488,7 @@ fn prepare_and_cache_counters_hold_across_extents_options_and_archs() {
         check_rows("warm launch", &plan, &exact, &rows, 1e-5);
         assert_eq!(
             nvrtc_calls(),
-            compiles + 1,
+            compiles + NVRTC_COMPILES_PER_ARTIFACT,
             "a warm launch must not compile"
         );
         assert_eq!(module_loads(), loads + 1, "a warm launch must not load");

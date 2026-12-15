@@ -1159,11 +1159,12 @@ extern "C" __global__ void t4a_fused_elementwise(
   its buffer. `len` is the product of the extents. The extents, strides and offsets are
   runtime values: one compiled artifact serves every shape, stride and offset of that
   rank; only the rank and the plan enter the source and the key.
-- Inputs may broadcast (stride zero) and use negative strides; outputs must be
-  injective (no stride-zero axis of extent above one). Every operand must stay inside
-  its allocation, outputs must be pairwise disjoint and disjoint from the inputs, and
-  each launch uses the flat geometry over `len` (`plan_fused_strided`, which validates
-  all of this except disjointness and returns the exact `layout` argument bytes).
+- Inputs may broadcast (stride zero), and strides may be negative. Every operand
+  must stay inside its allocation. Each output must be injective (no two logical
+  elements of that output may alias), and outputs must be pairwise disjoint and
+  disjoint from the inputs. Full output injectivity and disjointness are caller
+  contracts that `plan_fused_strided` does not validate. The planner returns the
+  flat launch geometry over `len` and the exact `layout` argument bytes.
 - `EmittedFusion::header()` is the typedefs above plus the prototype (under
   `__CUDACC__`), and `EmittedFusion::abi_manifest()` is the machine-readable JSON
   description of the entry and its parameters (name, kind, C type, size, alignment).

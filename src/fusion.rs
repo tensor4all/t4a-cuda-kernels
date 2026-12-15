@@ -379,8 +379,10 @@ impl FusedStridedLaunch {
 /// length in elements. Every layout must have the emitted rank and the same extents;
 /// the outputs must not broadcast (no stride-zero axis with extent above one); every
 /// layout must stay inside its allocation. Inputs may broadcast and any stride may be
-/// negative. Outputs must be pairwise disjoint and disjoint from the inputs — this is
-/// the caller's contract, as for every entry of the ABI, and is not checked.
+/// negative. Each output must be injective (no two logical elements of that output
+/// may alias), and outputs must be pairwise disjoint and disjoint from the inputs.
+/// Full output injectivity and disjointness are caller contracts that this planner
+/// does not validate.
 ///
 /// # Errors
 ///

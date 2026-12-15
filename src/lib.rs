@@ -22,6 +22,7 @@ use core::fmt;
 
 pub mod fusion;
 pub mod metal;
+pub mod specialization;
 
 pub use fusion::{
     artifact_key, emit_fusion, plan_fused, ArtifactKey, EmittedFusion, FusionInstruction,
@@ -899,11 +900,14 @@ impl Entry {
 /// Which rank policy a plan selected.
 ///
 /// Every entry that walks a runtime rank has a fast symbol (rank at most
-/// [`MAX_RANK`], the revision 1-8 implementation) and a general symbol whose name
-/// ends in `_any` (general path, geometry in device memory). The variant is chosen
-/// from every participating rank and map length, never from the host storage type,
-/// and the consumer's artifact or prepared-plan key must include the symbol name so
-/// the two cannot share a cached module.
+/// [`MAX_RANK`], fixed-capacity by-value layout parameters), except
+/// `tiled_transpose`, `tiled_unary` and `tiled_binary`, which have only that symbol;
+/// the rank-walking entries also have a general symbol whose name ends in `_any`
+/// (general path, geometry in device memory). The variant is chosen from every
+/// participating rank and map length, never from the host storage type. Both
+/// symbols are compiled from the same translation unit, so the compilation artifact
+/// is the module: the symbol belongs to the prepared-plan key
+/// (`specialization::prepared_entry_key`), not to the module artifact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RankVariant {
     /// The fast symbol; every participating rank is at most [`MAX_RANK`].

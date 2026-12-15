@@ -133,14 +133,14 @@ empty (`len == 0`) and rank-0 (`len == 1`) cases. The two layouts of
 ### Fixed-size metadata arrays
 
 Each `long long x[25]` in the PODs above is a slot array of which the first
-`rank` (or `*_len` / `window_rank`) entries are significant. A kernel resolves a
-*runtime* axis with an unrolled masked select
-(`t4a_cuda_axis_value`/`t4a_cuda_axis_add` in the header), which reads all 25
-slots and masks the contribution of the insignificant ones; the coordinate
-vectors a kernel builds for itself are filled completely for the same reason.
-Callers must therefore zero-initialize the whole array -- every facade-side
-mirror and every `plan_*` output does -- so that an insignificant slot is never
-an uninitialized read. Its value cannot change a result.
+`rank` (or `*_len` / `window_rank`) entries are significant. The fast-path helper
+`t4a_cuda_axis_value` (and `t4a_cuda_axis_add`) resolves a *runtime* axis with an
+unrolled masked select over all 25 slots, masking the contribution of the
+insignificant ones; a body that indexes the array directly (the gather window walk,
+for example) reads only the significant slots. Callers must therefore
+zero-initialize the whole array -- every facade-side mirror and every `plan_*
+output does -- so that a masked read never sees an uninitialized slot. Its value
+cannot change a result.
 
 ## Entries
 
@@ -1085,10 +1085,10 @@ Fast/general pairs, per source:
 
 | Source | Pairs |
 | --- | --- |
-| `movement.cu` | `fill_zero_view`, `materialize_strided`, `contiguous_to_view`, `strided_to_strided` |
+| `movement.cu` | `fill_zero_view`, `materialize_strided`, `contiguous_to_view`, `strided_to_strided`, `broadcast_in_dim`, `concatenate_copy` |
 | `window.cu` | `slice`, `dynamic_slice`, `dynamic_update_slice`, `pad` (the general `pad` takes `edge_low` and `interior` only; `edge_high` is a by-value extent input that the facade folds into `out_layout`) |
 | `diagonal.cu` | `extract_diagonal`, `embed_diagonal_copy`, `tril_view`, `triu_view` |
-| `elementwise.cu` | `combined_strided`, `strided_unary`, `strided_binary`, `strided_compare`, `strided_select`, `tiled_unary`, `tiled_binary` |
+| `elementwise.cu` | `combined_strided`, `strided_unary`, `strided_binary`, `strided_compare`, `strided_select` |
 | `gather_scatter.cu` | `gather`, `scatter_add` |
 | `reduce.cu` | `reduce`, `reduce_partials` |
 | `linalg_aux.cu` | `fill_one`, `matrix_adjoint`, `householder_explicit_v`, `identity_shifted`, `qr_phase`, `qr_apply_phase`, `upper_trapezoidal_violation`, `householder_assemble`, `lu_extract_outputs`, `lu_apply_pivots` |
@@ -1099,7 +1099,7 @@ arguments with each rank-bearing parameter replaced by its `_any` form.
 
 The general path is numerically identical to the fast path: the same formulas, the
 same fold objects and the same per-output accumulation order. It does not inherit
-the fast path's unrolled eight-slot tricks, so its bodies keep no rank-sized state
+the fast path's fixed-capacity unrolled lookups, so its bodies keep no rank-sized state
 and read a runtime axis with a direct subscript.
 
 [`docs/design/slice-dynamic-rank.md`](../design/slice-dynamic-rank.md) §1 records
@@ -1203,7 +1203,7 @@ are the complete set the facade can request.
 | `t4a_cuda_materialize_strided`, `t4a_cuda_contiguous_to_view`, `t4a_cuda_strided_to_strided`, `t4a_cuda_fill_zero_view` | 32-bit and 64-bit quotient walk of the coordinate decode; the element address, the strides and the offset are 64-bit in both | `len <= INT32_MAX`, where `len` is the logical count and therefore the extent product, so every extent and every quotient fits 32 bits before anything is cast; otherwise the 64-bit decoder runs |
 | every other entry | dtype, plus the op/strategy tags of the reduction and elementwise entries | runtime tags |
 | `t4a_cuda_broadcast_in_dim` | the dimension map is a by-value `t4a_cuda_axis_values` (bounded by `T4A_CUDA_MAX_RANK`) or a device-resident int64 array in the `_any` form | the host: the map is runtime data, never a compiled constant, so one module serves every map of a rank |
-| every rank-walking entry (`t4a_cuda_layout`, `t4a_cuda_axis_values`, gather/scatter plan parameters) | fast path (rank <= 25, unrolled literal subscripts) and general path (`_any` symbol, runtime-bounded walk, geometry in device memory) | the **host** selects the symbol from every participating rank and map length. The variant is therefore host-side, never a launch-uniform branch inside one symbol, and the symbol name is part of the consumer's artifact / prepared-plan key so the two variants cannot share a cached module. Concrete ranks, extents and map lengths stay runtime values in both |
+| every rank-walking entry (`t4a_cuda_layout`, `t4a_cuda_axis_values`, gather/scatter plan parameters; the layout-taking `tiled_unary`/`tiled_binary` walk a runtime rank but have no `_any` twin) | fast path (rank <= 25, fixed-capacity by-value layout parameters; the movement coordinate decode unrolls that fixed capacity with a `rank` break, while gather, broadcast and concatenate walk the runtime rank with `#pragma unroll 1`) and, for the entries that have one, general path (`_any` symbol, runtime-bounded walk, geometry in device memory) | the **host** selects the symbol from every participating rank and map length. The variant is therefore host-side, never a launch-uniform branch inside one symbol. Concrete ranks, extents and map lengths stay runtime values in both. Both symbols are compiled from the same translation unit, so the symbol belongs to the prepared-plan key (`specialization::prepared_entry_key`); the compilation artifact is the module (`specialization::module_artifact_key`) |
 
 Rank stays a runtime argument in every entry (the layout POD carries it), and so
 do the reduction split policy, the reduction order and the shuffle topology; none
@@ -1211,6 +1211,24 @@ of them is a compiled variant. The two index-width variants change no result: th
 replace a 64-bit quotient by a 32-bit one over a proved range and keep the same
 64-bit address arithmetic, so the element index, and with it every value, is
 identical.
+
+### Artifact key
+
+A module's compilation artifact is identified, in
+`specialization::module_artifact_key`, by the ABI revision, the module name, the
+composed source (this header plus the translation unit), the compiler options, the
+target (architecture and output kind) and the compiler version. Every compiled
+parameter is in that source. The dtype tag and the algorithm tags above are
+selected inside one symbol, so they do not change the artifact; a variant that
+does specialize source (the fusion emitter's dtype and op set) is in the key
+through the emitted text. Extents, strides, offsets, lengths, starts,
+padding/window amounts and numerical scalars never enter it.
+
+The selected symbol (fast or `_any`) is part of the prepared-plan key
+(`specialization::prepared_entry_key`: the module artifact plus the symbol), not
+of the module artifact, because both rank symbols are compiled from the same
+translation unit. A consumer compiles the module once and caches one prepared
+binding per symbol.
 
 ## Launch geometry
 

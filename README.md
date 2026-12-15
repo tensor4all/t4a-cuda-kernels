@@ -103,6 +103,7 @@ with NVRTC and observed compile counts.
 - [Local GPU evidence: linalg auxiliaries](docs/worklogs/2026-10-21-linalg-aux-slice.md)
 - [Slice plan: rank-revealing QR primitives](docs/design/slice-rrqr.md)
 - [Slice plan: fused-expression emitter](docs/design/slice-fusion-emitter.md)
+- [Slice plan: compiled-parameter classification](docs/design/slice-compiled-parameters.md)
 - [Slice plan: Metal source set and planning](docs/design/slice-metal-elementwise.md)
 - [Local GPU evidence: Metal elementwise](docs/worklogs/2026-11-14-metal-elementwise-slice.md)
 - [Local GPU evidence: RRQR primitives](docs/worklogs/2026-10-21-rrqr-slice.md)

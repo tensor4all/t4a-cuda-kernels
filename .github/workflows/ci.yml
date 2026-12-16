@@ -56,14 +56,21 @@ jobs:
       # without it `--all-targets` skips `tests/metal_kernels.rs` entirely.
       - run: cargo clippy -j 4 --locked --all-targets -- -D warnings
       - run: cargo clippy -j 4 --locked --all-targets --features gpu-tests-metal -- -D warnings
+      - run: cargo clippy -j 4 --locked --example standalone_consumer --features gpu-tests -- -D warnings
 
-      - name: Host tests (no CUDA, no Metal device)
-        run: cargo test -j 4 --locked
+      - name: Host tests and standalone example (no CUDA, no Metal device)
+        run: |
+          cargo test -j 4 --locked
+          cargo run -j 4 --locked --example standalone_consumer
 
-      - name: Compile the device test suites (no device needed)
+      - name: Compile the device test suites and standalone CUDA example (no device needed)
         run: |
           cargo test -j 4 --locked --features gpu-tests --no-run
           cargo test -j 4 --locked --features gpu-tests-metal --no-run
+          cargo build -j 4 --locked --example standalone_consumer --features gpu-tests
+
+      - name: Build rustdoc
+        run: cargo doc -j 4 --locked --no-deps
 
   kernel-compile:
     # 22.04: the distribution CUDA 12.6.3 ships an installer for.

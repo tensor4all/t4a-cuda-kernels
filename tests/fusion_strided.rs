@@ -347,6 +347,17 @@ fn runtime_layouts_are_validated() {
 }
 
 #[test]
+fn empty_extent_returns_empty_launch_before_overflow() {
+    let emitted = emit_fusion_strided(&plan(DType::F32), 3).unwrap();
+    let empty = Layout::new(&[i64::MAX, 2, 0], &[1, i64::MAX, 0], 0).unwrap();
+    let e = LayoutRef::from(&empty);
+    let launch = plan_fused_strided(&emitted, &[(e, 1), (e, 1)], &[(e, 1), (e, 1)]).unwrap();
+    assert_eq!(launch.launch(), Launch::EMPTY);
+    assert!(launch.is_empty());
+    assert_eq!(launch.len(), 0);
+}
+
+#[test]
 fn rank_and_parameter_budget_bounds() {
     let plan = plan(DType::F64);
     assert!(emit_fusion_strided(&plan, MAX_RANK as u32).is_ok());

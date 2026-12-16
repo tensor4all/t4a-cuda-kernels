@@ -523,9 +523,31 @@ fn every_rank_from_zero_to_four_runs() {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
+struct C32 {
+    re: f32,
+    im: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
 struct C64 {
     re: f64,
     im: f64,
+}
+
+fn c32_mul(a: C32, b: C32) -> C32 {
+    C32 {
+        re: a.re * b.re - a.im * b.im,
+        im: a.re * b.im + a.im * b.re,
+    }
+}
+
+fn c32_div(a: C32, b: C32) -> C32 {
+    let denominator = b.re * b.re + b.im * b.im;
+    C32 {
+        re: (a.re * b.re + a.im * b.im) / denominator,
+        im: (a.im * b.re - a.re * b.im) / denominator,
+    }
 }
 
 fn cmul(a: C64, b: C64) -> C64 {
@@ -660,4 +682,141 @@ fn c64_strided_views_match_the_cpu_reference() {
         }
     }
     assert_eq!(nvrtc_calls(), calls, "no recompilation across shapes");
+}
+
+/// The C32 counterpart with fixed literal inputs: `out0 = conj(a * b) / c`,
+/// `out1 = -(a + 2)` over a padded and a reversed output and a transposed, a
+/// broadcast and a reversed input, all at one fixed shape `[2, 3]`.
+#[test]
+fn c32_strided_views_match_the_cpu_reference() {
+    use FusionOperand::{Input, Value};
+    const IN0: [(f32, f32); 13] = [
+        (0.5, -1.0),
+        (1.25, 0.75),
+        (-0.5, 2.0),
+        (2.0, -0.25),
+        (0.75, 1.5),
+        (-1.5, -0.5),
+        (0.25, 0.5),
+        (1.0, -2.0),
+        (-0.75, 1.25),
+        (1.5, 0.0),
+        (-0.25, -1.75),
+        (0.0, 1.0),
+        (2.5, 0.5),
+    ];
+    const IN1: [(f32, f32); 4] = [(0.5, 0.25), (1.0, -0.5), (-0.75, 1.5), (2.0, 1.0)];
+    const IN2: [(f32, f32); 6] = [
+        (1.0, 0.5),
+        (0.5, -1.0),
+        (2.0, 2.0),
+        (-1.5, 0.25),
+        (0.75, 0.75),
+        (1.25, -0.5),
+    ];
+
+    let plan = FusionPlan {
+        dtype: DType::C32,
+        inputs: 3,
+        instructions: vec![
+            instruction(FusionOp::Mul, &[Input(0), Input(1)]),
+            instruction(FusionOp::Conj, &[Value(0)]),
+            instruction(FusionOp::Div, &[Value(1), Input(2)]),
+            instruction(FusionOp::Add, &[Input(0), FusionOperand::constant(2.0)]),
+            instruction(FusionOp::Neg, &[Value(3)]),
+        ],
+        outputs: vec![Value(2), Value(4)],
+    };
+    let emitted = emit_fusion_strided(&plan, 2).unwrap();
+    let mut consumer = Consumer::new();
+    let function = consumer.prepare(&emitted);
+    let extents = [2i64, 3];
+    let outputs = [padded(&extents), reversed(&extents)];
+    let inputs = [
+        transposed(&extents),
+        broadcast(&extents, 1),
+        reversed(&extents),
+    ];
+    assert_eq!(inputs[0].span, IN0.len() as i64);
+    assert_eq!(inputs[1].span, IN1.len() as i64);
+    assert_eq!(inputs[2].span, IN2.len() as i64);
+    let host: Vec<Vec<C32>> = [&IN0[..], &IN1[..], &IN2[..]]
+        .into_iter()
+        .map(|values| values.iter().map(|&(re, im)| C32 { re, im }).collect())
+        .collect();
+    let session = &consumer.session;
+    let input_bufs: Vec<_> = host.iter().map(|values| upload(session, values)).collect();
+    let output_bufs: Vec<_> = outputs
+        .iter()
+        .map(|view| written(session, &vec![SENTINEL; view.span as usize * 8]))
+        .collect();
+
+    let out_refs: Vec<_> = outputs
+        .iter()
+        .map(|view| (LayoutRef::from(&view.layout), view.span))
+        .collect();
+    let in_refs: Vec<_> = inputs
+        .iter()
+        .map(|view| (LayoutRef::from(&view.layout), view.span))
+        .collect();
+    let args = plan_fused_strided(&emitted, &out_refs, &in_refs).unwrap();
+    let mut slots: Vec<Slot> = output_bufs
+        .iter()
+        .map(Slot::ptr)
+        .chain(input_bufs.iter().map(Slot::ptr))
+        .collect();
+    slots.push(Slot::bytes(args.layout_bytes()));
+    slots.push(Slot::i64(args.len()));
+    launch(function, &args.launch(), session.stream(), &mut slots);
+    let results: Vec<Vec<u8>> = output_bufs
+        .iter()
+        .map(|buf| read_bytes(session, buf))
+        .collect();
+    let mut touched = [
+        vec![false; outputs[0].span as usize],
+        vec![false; outputs[1].span as usize],
+    ];
+    for flat in 0..args.len() {
+        let a = host[0][inputs[0].address(flat)];
+        let b = host[1][inputs[1].address(flat)];
+        let c = host[2][inputs[2].address(flat)];
+        let product = c32_mul(a, b);
+        let expected = [
+            c32_div(
+                C32 {
+                    re: product.re,
+                    im: -product.im,
+                },
+                c,
+            ),
+            C32 {
+                re: -(a.re + 2.0),
+                im: -a.im,
+            },
+        ];
+        for (output, view) in outputs.iter().enumerate() {
+            let address = view.address(flat);
+            touched[output][address] = true;
+            let actual: C32 = from_bytes(&results[output][address * 8..(address + 1) * 8])[0];
+            let want = expected[output];
+            let scale = want.re.abs().max(want.im.abs()).max(1.0);
+            assert!(
+                (actual.re - want.re).abs() <= 1e-5 * scale
+                    && (actual.im - want.im).abs() <= 1e-5 * scale,
+                "output {output} at flat {flat}: {actual:?} vs {want:?}"
+            );
+        }
+    }
+    for (output, flags) in touched.iter().enumerate() {
+        for (address, &was) in flags.iter().enumerate() {
+            if !was {
+                assert!(
+                    results[output][address * 8..(address + 1) * 8]
+                        .iter()
+                        .all(|&byte| byte == SENTINEL),
+                    "output {output} written outside its layout at element {address}"
+                );
+            }
+        }
+    }
 }

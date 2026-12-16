@@ -417,17 +417,31 @@ pub fn plan_fused_strided<'a>(
             return Err(Error::ShapeMismatch);
         }
     }
-    // An empty shape writes nothing, so only a non-empty one can race through a
-    // broadcast output axis (and `Layout::compact` gives an empty shape zero strides).
-    for (layout, _) in outputs {
-        if layout.element_count()? != 0 && !layout.rejects_broadcast_axis() {
-            return Err(Error::BroadcastDestination);
+    // An empty shape writes nothing: short-circuit before any extent product or
+    // address arithmetic, which may overflow for a shape such as `[i64::MAX, 2, 0]`.
+    // Only a non-empty shape can race through a broadcast output axis.
+    let empty = extents.contains(&0);
+    if empty {
+        for (_, len) in outputs.iter().chain(inputs) {
+            if *len < 0 {
+                return Err(Error::NegativeCount);
+            }
+        }
+    } else {
+        for (layout, _) in outputs {
+            if !layout.rejects_broadcast_axis() {
+                return Err(Error::BroadcastDestination);
+            }
+        }
+        for (layout, len) in outputs.iter().chain(inputs) {
+            layout.check_span(*len, manifest.dtype.size())?;
         }
     }
-    for (layout, len) in outputs.iter().chain(inputs) {
-        layout.check_span(*len, manifest.dtype.size())?;
-    }
-    let len = outputs[0].0.element_count()?;
+    let len = if empty {
+        0
+    } else {
+        outputs[0].0.element_count()?
+    };
     let launch = flat_launch(len)?;
     let mut layout = Vec::with_capacity(layout_struct_bytes(rank, outputs.len() + inputs.len()));
     for extent in extents {

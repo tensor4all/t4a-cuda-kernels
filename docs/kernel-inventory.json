@@ -646,7 +646,7 @@
           "cuda_port": {
             "status": "ported",
             "target": "t4a_cuda_binary (T4A_CUDA_BINARY_DIV_COMPLEX, C32/C64)",
-            "reason": "Ported via t4a_cuda_div_complex_parts_at in cuda/src/elementwise.cu."
+            "reason": "Ported in cuda/src/elementwise.cu, which calls the helper t4a_cuda_div_complex_parts_at defined in cuda/include/t4a/abi.cuh."
           }
         },
         {

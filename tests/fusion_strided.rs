@@ -303,6 +303,41 @@ fn runtime_layouts_are_validated() {
         plan_fused_strided(&emitted, &[(c, -1), (c, 12)], &[(c, 12), (c, 12)]),
         Err(Error::NegativeCount)
     );
+    // Address arithmetic that leaves `long long`: the largest reachable offset of a
+    // stride-`i64::MAX` axis plus the offset overflows.
+    let square = Layout::compact(&[2, 2]).unwrap();
+    let s = LayoutRef::from(&square);
+    let huge_stride = Layout::new(&[2, 2], &[i64::MAX, 1], 1).unwrap();
+    assert_eq!(
+        plan_fused_strided(
+            &emitted,
+            &[(s, 4), (s, 4)],
+            &[(LayoutRef::from(&huge_stride), i64::MAX), (s, 4)]
+        ),
+        Err(Error::Overflow)
+    );
+    // The element offset fits, but its byte offset at eight bytes per element does not.
+    let emitted_f64 = emit_fusion_strided(&plan(DType::F64), 2).unwrap();
+    let far = Layout::new(&[2, 2], &[1, 2], i64::MAX / 4).unwrap();
+    assert_eq!(
+        plan_fused_strided(
+            &emitted_f64,
+            &[(s, 4), (s, 4)],
+            &[(LayoutRef::from(&far), i64::MAX), (s, 4)]
+        ),
+        Err(Error::Overflow)
+    );
+    // A logical shape whose flat launch exceeds the grid limit.
+    let vast = Layout::compact(&[1 << 20, 1 << 20]).unwrap();
+    let v = LayoutRef::from(&vast);
+    assert_eq!(
+        plan_fused_strided(
+            &emitted,
+            &[(v, 1 << 40), (v, 1 << 40)],
+            &[(v, 1 << 40), (v, 1 << 40)]
+        ),
+        Err(Error::LaunchLimit)
+    );
     // An empty shape is a validated empty launch, whatever the allocation.
     let empty = Layout::compact(&[0, 4]).unwrap();
     let e = LayoutRef::from(&empty);

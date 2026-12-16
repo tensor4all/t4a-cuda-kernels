@@ -1,0 +1,283 @@
+==== Add ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, const float* in1, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = in1[index];
+  const float v2 = t4a_cuda_add(v0, v1);
+  out0[index] = v2;
+}
+==== Mul ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, const float* in1, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = in1[index];
+  const float v2 = t4a_cuda_mul(v0, v1);
+  out0[index] = v2;
+}
+==== Div ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, const float* in1, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = in1[index];
+  const float v2 = (v0 / v1);
+  out0[index] = v2;
+}
+==== Neg ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = t4a_cuda_neg(v0);
+  out0[index] = v1;
+}
+==== Abs ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = t4a_cuda_fabs(v0);
+  out0[index] = v1;
+}
+==== Max ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, const float* in1, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = in1[index];
+  const float v2 = t4a_cuda_max(v0, v1);
+  out0[index] = v2;
+}
+==== Min ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, const float* in1, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = in1[index];
+  const float v2 = t4a_cuda_min(v0, v1);
+  out0[index] = v2;
+}
+==== Clamp ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, const float* in1, const float* in2, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = in1[index];
+  const float v2 = in2[index];
+  const float v3 = t4a_cuda_clamp(v0, v1, v2);
+  out0[index] = v3;
+}
+==== Exp ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = t4a_cuda_exp(v0);
+  out0[index] = v1;
+}
+==== Log ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = t4a_cuda_log(v0);
+  out0[index] = v1;
+}
+==== Sin ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = t4a_cuda_sin(v0);
+  out0[index] = v1;
+}
+==== Cos ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = t4a_cuda_cos(v0);
+  out0[index] = v1;
+}
+==== Tanh ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = t4a_cuda_tanh(v0);
+  out0[index] = v1;
+}
+==== Sqrt ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = t4a_cuda_sqrt(v0);
+  out0[index] = v1;
+}
+==== Rsqrt ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = t4a_cuda_rsqrt(v0);
+  out0[index] = v1;
+}
+==== Pow ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, const float* in1, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = in1[index];
+  const float v2 = t4a_cuda_pow(v0, v1);
+  out0[index] = v2;
+}
+==== Expm1 ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = t4a_cuda_expm1(v0);
+  out0[index] = v1;
+}
+==== Log1p ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = t4a_cuda_log1p(v0);
+  out0[index] = v1;
+}
+==== Erf ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = t4a_cuda_erf(v0);
+  out0[index] = v1;
+}
+==== Lt ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, const float* in1, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = in1[index];
+  const bool v2 = (v0 < v1);
+  const float v3 = (v2 ? v0 : v1);
+  out0[index] = v3;
+}
+==== Le ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, const float* in1, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = in1[index];
+  const bool v2 = (v0 <= v1);
+  const float v3 = (v2 ? v0 : v1);
+  out0[index] = v3;
+}
+==== Gt ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, const float* in1, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = in1[index];
+  const bool v2 = (v0 > v1);
+  const float v3 = (v2 ? v0 : v1);
+  out0[index] = v3;
+}
+==== Ge ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, const float* in1, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = in1[index];
+  const bool v2 = (v0 >= v1);
+  const float v3 = (v2 ? v0 : v1);
+  out0[index] = v3;
+}
+==== Eq ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, const float* in1, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = in1[index];
+  const bool v2 = (v0 == v1);
+  const float v3 = (v2 ? v0 : v1);
+  out0[index] = v3;
+}
+==== Ne ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, const float* in1, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = in1[index];
+  const bool v2 = (v0 != v1);
+  const float v3 = (v2 ? v0 : v1);
+  out0[index] = v3;
+}
+==== Select ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, const float* in0, const float* in1, const float* in2, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = in1[index];
+  const float v2 = in2[index];
+  const bool v3 = (v0 < v1);
+  const float v4 = (v3 ? v1 : v2);
+  out0[index] = v4;
+}

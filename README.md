@@ -118,6 +118,20 @@ Deliberately excluded from this crate (see [docs/kernel-inventory.md](docs/kerne
 
 Reusable CUDA C++ source/header assets (`cuda/`) and Metal MSL sources (`metal/`) with documented C-compatible ABIs, plus the dependency-free Rust facade (`t4a_cuda_kernels`) for metadata validation, source composition (`source::compose`, `metal::source::compose`), fused-expression emission (`fusion::emit_fusion`), and launch/workspace planning (`plan_*`, `metal::plan_*`).
 
+The fused-expression emitter (`t4a_cuda_kernels::fusion`) receives a small
+runtime-independent operation description: a dtype, the input count, a topologically
+ordered instruction list and the live-out values. It emits a self-contained CUDA C++
+kernel whose only runtime arguments are the buffer pointers and `len` (the
+contiguous variant) or the pointers, a by-value layout of every operand and `len`
+(the strided variant of a classified rank, `emit_fusion_strided`), together with a
+declarations header and a JSON ABI manifest; extents,
+strides and offsets never enter the source, and the artifact key is the canonical
+key material (source plus the caller's compiler options, target and compiler
+identity). The caller compiles or retrieves cached artifacts during prepare, binds
+modules to its own runtimes, recomputes the grid from each `len` and reuses the code;
+see the [preparation/cache contract](docs/design/cubecl-kernel-port.md#preparation-compilation-and-private-caches)
+and `tests/gpu_fusion.rs` for the reference consumer with observed NVRTC counts.
+
 Device compilation/testing is explicit; the default build and its tests do not initialize CUDA or Metal. Published on crates.io as [`t4a-cuda-kernels`](https://crates.io/crates/t4a-cuda-kernels).
 
 ## Continuous integration
@@ -127,9 +141,9 @@ Device compilation/testing is explicit; the default build and its tests do not i
 | Job | What it proves |
 | --- | --- |
 | `rust` | `cargo fmt --check`, `cargo metadata --locked --offline`, `cargo clippy --locked --all-targets -D warnings` (default, `--features gpu-tests-metal`, and `--example standalone_consumer --features gpu-tests`), host tests (`cargo test --locked`), host execution of `examples/standalone_consumer`, device test and example compilation (`cargo test --locked --features gpu-tests --no-run`, `--features gpu-tests-metal --no-run`, and `cargo build --locked --example standalone_consumer --features gpu-tests`), and rustdoc build (`cargo doc --locked --no-deps`) |
-| `kernel-compile` | every `cuda/src/*.cu` compiles with `nvcc -std=c++17 -cubin -arch=sm_80 -I cuda/include`, and so does `tests/cuda/cbrng_kernels.cu` with `--fmad=false`, using the CUDA 12.6.3 toolkit installed by `Jimver/cuda-toolkit` (installer cached between runs) on `ubuntu-22.04` |
+| `kernel-compile` | every `cuda/src/*.cu` compiles with `nvcc -std=c++17 -cubin -arch=sm_80 -I cuda/include`, so does `tests/cuda/cbrng_kernels.cu` with `--fmad=false`, and so does every golden case of the fused-expression emitter (written out by `tests/fusion_golden.rs`, compiled with no include path), using the CUDA 12.6.3 toolkit installed by `Jimver/cuda-toolkit` (installer cached between runs) on `ubuntu-22.04` |
 
-The host test lane is exactly the test set that needs no GPU: each `tests/gpu_*.rs` target declares `required-features = ["gpu-tests"]`, so a default `cargo test` runs `tests/planning.rs`, `tests/fusion.rs`, `tests/harness_lookup.rs`, and `tests/metal_planning.rs` and touches no device. `tests/metal_kernels.rs` declares `required-features = ["gpu-tests-metal"]`. Numerical GPU validation runs on local hardware (`cargo test --features gpu-tests` on A100; `cargo test --features gpu-tests-metal` on Apple Silicon) and is recorded in [`docs/worklogs/`](docs/worklogs/); this repository has no hosted GPU gate, by design rather than by omission.
+The host test lane is exactly the test set that needs no GPU: each `tests/gpu_*.rs` target declares `required-features = ["gpu-tests"]`, so a default `cargo test` runs `tests/planning.rs`, `tests/fusion.rs`, `tests/fusion_strided.rs`, `tests/fusion_golden.rs` (the emitter, its strided planning and its golden sources), `tests/harness_lookup.rs`, and `tests/metal_planning.rs` and touches no device. `tests/metal_kernels.rs` declares `required-features = ["gpu-tests-metal"]`. Numerical GPU validation runs on local hardware (`cargo test --features gpu-tests` on A100; `cargo test --features gpu-tests-metal` on Apple Silicon) and is recorded in [`docs/worklogs/`](docs/worklogs/); this repository has no hosted GPU gate, by design rather than by omission.
 
 ## Review and merge gate
 

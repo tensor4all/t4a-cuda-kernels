@@ -1,0 +1,64 @@
+==== f32 ====
+extern "C" __global__ void t4a_fused_elementwise(float* out0, float* out1, const float* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const float v0 = in0[index];
+  const float v1 = t4a_cuda_add(v0, __int_as_float(0x80000000));
+  const float v2 = t4a_cuda_add(v1, __int_as_float(0x7f800000));
+  const float v3 = t4a_cuda_add(v2, __int_as_float(0xff800000));
+  const float v4 = t4a_cuda_add(v3, __int_as_float(0x7fc00000));
+  const float v5 = t4a_cuda_add(v4, __int_as_float(0x00000000));
+  const float v6 = t4a_cuda_add(v5, __int_as_float(0x3dcccccd));
+  out0[index] = v6;
+  out1[index] = __int_as_float(0xc0000000);
+}
+==== f64 ====
+extern "C" __global__ void t4a_fused_elementwise(double* out0, double* out1, const double* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const double v0 = in0[index];
+  const double v1 = t4a_cuda_add(v0, __longlong_as_double(static_cast<long long>(0x8000000000000000ULL)));
+  const double v2 = t4a_cuda_add(v1, __longlong_as_double(static_cast<long long>(0x7ff0000000000000ULL)));
+  const double v3 = t4a_cuda_add(v2, __longlong_as_double(static_cast<long long>(0xfff0000000000000ULL)));
+  const double v4 = t4a_cuda_add(v3, __longlong_as_double(static_cast<long long>(0x7ff800000000beefULL)));
+  const double v5 = t4a_cuda_add(v4, __longlong_as_double(static_cast<long long>(0x0000000000000001ULL)));
+  const double v6 = t4a_cuda_add(v5, __longlong_as_double(static_cast<long long>(0x3fb999999999999aULL)));
+  out0[index] = v6;
+  out1[index] = __longlong_as_double(static_cast<long long>(0xc000000000000000ULL));
+}
+==== c32 ====
+extern "C" __global__ void t4a_fused_elementwise(t4a_cuda_c32* out0, t4a_cuda_c32* out1, const t4a_cuda_c32* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const t4a_cuda_c32 v0 = in0[index];
+  const t4a_cuda_c32 v1 = t4a_cuda_add(v0, t4a_cuda_c32{__int_as_float(0x80000000), 0.0f});
+  const t4a_cuda_c32 v2 = t4a_cuda_add(v1, t4a_cuda_c32{__int_as_float(0x7f800000), 0.0f});
+  const t4a_cuda_c32 v3 = t4a_cuda_add(v2, t4a_cuda_c32{__int_as_float(0xff800000), 0.0f});
+  const t4a_cuda_c32 v4 = t4a_cuda_add(v3, t4a_cuda_c32{__int_as_float(0x7fc00000), 0.0f});
+  const t4a_cuda_c32 v5 = t4a_cuda_add(v4, t4a_cuda_c32{__int_as_float(0x00000000), 0.0f});
+  const t4a_cuda_c32 v6 = t4a_cuda_add(v5, t4a_cuda_c32{__int_as_float(0x3dcccccd), 0.0f});
+  out0[index] = v6;
+  out1[index] = t4a_cuda_c32{__int_as_float(0xc0000000), 0.0f};
+}
+==== c64 ====
+extern "C" __global__ void t4a_fused_elementwise(t4a_cuda_c64* out0, t4a_cuda_c64* out1, const t4a_cuda_c64* in0, long long len) {
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= len) {
+    return;
+  }
+  const t4a_cuda_c64 v0 = in0[index];
+  const t4a_cuda_c64 v1 = t4a_cuda_add(v0, t4a_cuda_c64{__longlong_as_double(static_cast<long long>(0x8000000000000000ULL)), 0.0});
+  const t4a_cuda_c64 v2 = t4a_cuda_add(v1, t4a_cuda_c64{__longlong_as_double(static_cast<long long>(0x7ff0000000000000ULL)), 0.0});
+  const t4a_cuda_c64 v3 = t4a_cuda_add(v2, t4a_cuda_c64{__longlong_as_double(static_cast<long long>(0xfff0000000000000ULL)), 0.0});
+  const t4a_cuda_c64 v4 = t4a_cuda_add(v3, t4a_cuda_c64{__longlong_as_double(static_cast<long long>(0x7ff800000000beefULL)), 0.0});
+  const t4a_cuda_c64 v5 = t4a_cuda_add(v4, t4a_cuda_c64{__longlong_as_double(static_cast<long long>(0x0000000000000001ULL)), 0.0});
+  const t4a_cuda_c64 v6 = t4a_cuda_add(v5, t4a_cuda_c64{__longlong_as_double(static_cast<long long>(0x3fb999999999999aULL)), 0.0});
+  out0[index] = v6;
+  out1[index] = t4a_cuda_c64{__longlong_as_double(static_cast<long long>(0xc000000000000000ULL)), 0.0};
+}

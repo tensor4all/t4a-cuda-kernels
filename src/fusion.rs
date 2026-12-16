@@ -1,8 +1,10 @@
 //! Fused element-wise expression emitter.
 //!
 //! A [`FusionPlan`] is a topologically ordered instruction list over the element-wise
-//! operations revision 6 defines. [`emit_fusion`] turns it into a self-contained CUDA
-//! C++ kernel (`t4a_fused_elementwise`), a manifest and the canonical artifact key.
+//! operations revision 6 defines. [`emit_fusion`] (identity views) and
+//! [`emit_fusion_strided`] (runtime extents, strides and offsets of a classified rank)
+//! turn it into a self-contained CUDA C++ kernel (`t4a_fused_elementwise`), its
+//! declarations header, an ABI manifest and the canonical artifact key.
 //!
 //! This module generates *source*; it never compiles, loads or launches anything. The
 //! caller compiles the emitted source (NVRTC or NVCC), loads the module in its own
@@ -10,10 +12,11 @@
 //! `docs/design/slice-fusion-emitter.md` for the contract.
 //!
 //! Classification: the dtype, the op set, their arity and the output count are
-//! compile-time because they shape the emitted code; the element count, every buffer
-//! address and the launch geometry are runtime and never enter the key.
+//! compile-time because they shape the emitted code, and so is the layout variant with
+//! the rank of a strided entry; the element count, every extent, stride and offset,
+//! every buffer address and the launch geometry are runtime and never enter the key.
 
-use crate::{flat_launch, DType, Error, Launch, FLAT_BLOCK};
+use crate::{flat_launch, DType, Error, Launch, LayoutRef, FLAT_BLOCK, MAX_RANK};
 
 /// Largest accepted CUDA kernel-parameter block. CUDA 12.0 allows 4 KiB of kernel
 /// parameters; the emitted entry passes one pointer per operand plus `len`, so the
@@ -202,6 +205,47 @@ pub struct FusionManifest {
     pub index_width: u32,
 }
 
+/// How the emitted entry addresses its operands. This is a compile-time
+/// classification: it shapes the emitted code and enters the artifact key.
+///
+/// - [`FusionLayout::Contiguous`]: every operand is a compact buffer of `len`
+///   elements, indexed by the flat thread index (the identity-view form).
+/// - [`FusionLayout::Strided`]: every operand has its own signed strides and offset
+///   over one shared logical shape of `rank` axes (axis 0 fastest, stride zero for a
+///   broadcast input). The extents, strides and offsets are **runtime** values, passed
+///   by value in one `t4a_fused_layout` argument, so one artifact serves every shape,
+///   stride and offset of that rank. Only the rank is classified, as the
+///   performance-preservation contract requires for rank specializations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FusionLayout {
+    Contiguous,
+    Strided { rank: u32 },
+}
+
+/// The role of one kernel parameter of the emitted entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FusionParameterKind {
+    /// A device pointer the entry writes (`T*`).
+    Output,
+    /// A device pointer the entry reads (`const T*`).
+    Input,
+    /// The by-value `t4a_fused_layout` struct of a strided entry.
+    Layout,
+    /// The by-value `long long len` element count.
+    Length,
+}
+
+/// One kernel parameter of the emitted entry, in argument order. `size` and `align`
+/// are the bytes the caller places in the launch's parameter buffer.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FusionParameter {
+    pub name: String,
+    pub kind: FusionParameterKind,
+    pub c_type: String,
+    pub size: u32,
+    pub align: u32,
+}
+
 /// Canonical artifact-key material: the ordered, length-prefixed inputs that decide
 /// whether two prepared kernels are the same artifact.
 ///
@@ -226,26 +270,63 @@ impl ArtifactKey {
     }
 }
 
-/// An emitted kernel: source text, manifest and artifact key.
+/// An emitted kernel: source text, header, ABI manifest and artifact key.
 ///
-/// The three are read-only together: a caller clones the bundle, not one field, so the
+/// The parts are read-only together: a caller clones the bundle, not one field, so the
 /// key can never describe a different source than the one it hands to its compiler.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmittedFusion {
     source: String,
+    header: String,
+    abi_manifest: String,
     manifest: FusionManifest,
+    layout: FusionLayout,
+    parameters: Vec<FusionParameter>,
     key: ArtifactKey,
 }
 
 impl EmittedFusion {
-    /// The generated CUDA C++ source.
+    /// The generated CUDA C++ source: a banner, the canonical ABI header verbatim,
+    /// [`EmittedFusion::header`] verbatim, then the entry's definition. It includes
+    /// nothing, so it compiles under NVRTC or NVCC without an include path.
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    /// The generated declarations: the `t4a_fused_layout` argument struct of a strided
+    /// entry (plain C, usable by a host C or C++ caller that packs the argument) and
+    /// the entry's prototype (under `__CUDACC__`). It expects the definitions of
+    /// `t4a/abi.cuh` before it, and is part of [`EmittedFusion::source`] verbatim.
+    pub fn header(&self) -> &str {
+        &self.header
+    }
+
+    /// The ABI manifest as canonical JSON text: entry, ABI revision, dtype, layout and
+    /// rank, operand counts, launch block, index width, includes and every kernel
+    /// parameter with its C type, size and alignment.
+    pub fn abi_manifest(&self) -> &str {
+        &self.abi_manifest
     }
 
     /// The manifest describing the emitted entry.
     pub fn manifest(&self) -> FusionManifest {
         self.manifest
+    }
+
+    /// The layout classification the entry was emitted for.
+    pub fn layout(&self) -> FusionLayout {
+        self.layout
+    }
+
+    /// The entry's kernel parameters, in argument order.
+    pub fn parameters(&self) -> &[FusionParameter] {
+        &self.parameters
+    }
+
+    /// Total bytes of the entry's kernel-parameter block (sizes in argument order,
+    /// each aligned; every parameter is 8-byte aligned, so there is no padding).
+    pub fn parameter_bytes(&self) -> usize {
+        self.parameters.iter().map(|p| p.size as usize).sum()
     }
 
     /// The canonical artifact key of this source and plan.
@@ -262,40 +343,400 @@ pub fn plan_fused(len: i64) -> Result<Launch, Error> {
     flat_launch(len)
 }
 
-/// Validate `plan` and emit the CUDA C++ source, manifest and artifact key.
+/// The runtime arguments of one launch of a strided fused entry: the geometry, the
+/// element count and the by-value `t4a_fused_layout` image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FusedStridedLaunch {
+    launch: Launch,
+    len: i64,
+    layout: Vec<u8>,
+}
+
+impl FusedStridedLaunch {
+    /// The launch geometry (empty when the logical shape has no element).
+    pub fn launch(&self) -> Launch {
+        self.launch
+    }
+
+    /// The `len` argument: the product of the shared extents.
+    pub fn len(&self) -> i64 {
+        self.len
+    }
+
+    /// Whether the logical shape is empty, in which case the caller skips the launch.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The exact bytes of the by-value `layout` argument, in the host's (little-endian)
+    /// order: the extents, then for every operand (outputs first, then inputs) its
+    /// offset followed by its strides, each a `long long`.
+    pub fn layout_bytes(&self) -> &[u8] {
+        &self.layout
+    }
+}
+
+/// Validate the runtime layouts of one launch of a strided entry and pack its
+/// arguments. Nothing about the source or the key changes: any shape, stride and
+/// offset of the emitted rank reuses the same artifact.
+///
+/// `outputs` and `inputs` pair each operand's layout with the caller's allocation
+/// length in elements. Every layout must have the emitted rank and the same extents;
+/// the outputs must not broadcast (no stride-zero axis with extent above one); every
+/// layout must stay inside its allocation. Inputs may broadcast and any stride may be
+/// negative. Each output must be injective (no two logical elements of that output
+/// may alias), and outputs must be pairwise disjoint and disjoint from the inputs.
+/// Full output injectivity and disjointness are caller contracts that this planner
+/// does not validate.
+///
+/// # Errors
+///
+/// [`Error::FusionOperand`] when `emitted` is not a strided entry or the operand counts
+/// differ from its manifest, [`Error::RankLength`] for a layout of another rank,
+/// [`Error::ShapeMismatch`] for unequal extents, [`Error::BroadcastDestination`],
+/// [`Error::OffsetOutOfSpan`], [`Error::NegativeCount`], [`Error::Overflow`] and
+/// [`Error::LaunchLimit`] as for the other strided planners.
+pub fn plan_fused_strided<'a>(
+    emitted: &EmittedFusion,
+    outputs: &[(LayoutRef<'a>, i64)],
+    inputs: &[(LayoutRef<'a>, i64)],
+) -> Result<FusedStridedLaunch, Error> {
+    let FusionLayout::Strided { rank } = emitted.layout else {
+        return Err(Error::FusionOperand);
+    };
+    let manifest = emitted.manifest;
+    if outputs.len() != manifest.outputs as usize || inputs.len() != manifest.inputs as usize {
+        return Err(Error::FusionOperand);
+    }
+    let extents = outputs[0].0.extents();
+    for (layout, _) in outputs.iter().chain(inputs) {
+        if layout.rank() != rank {
+            return Err(Error::RankLength);
+        }
+        if layout.extents() != extents {
+            return Err(Error::ShapeMismatch);
+        }
+    }
+    // An empty shape writes nothing: short-circuit before any extent product or
+    // address arithmetic, which may overflow for a shape such as `[i64::MAX, 2, 0]`.
+    // Only a non-empty shape can race through a broadcast output axis.
+    let empty = extents.contains(&0);
+    if empty {
+        for (_, len) in outputs.iter().chain(inputs) {
+            if *len < 0 {
+                return Err(Error::NegativeCount);
+            }
+        }
+    } else {
+        for (layout, _) in outputs {
+            if !layout.rejects_broadcast_axis() {
+                return Err(Error::BroadcastDestination);
+            }
+        }
+        for (layout, len) in outputs.iter().chain(inputs) {
+            layout.check_span(*len, manifest.dtype.size())?;
+        }
+    }
+    let len = if empty {
+        0
+    } else {
+        outputs[0].0.element_count()?
+    };
+    let launch = flat_launch(len)?;
+    let mut layout = Vec::with_capacity(layout_struct_bytes(rank, outputs.len() + inputs.len()));
+    for extent in extents {
+        layout.extend_from_slice(&extent.to_le_bytes());
+    }
+    for (operand, _) in outputs.iter().chain(inputs) {
+        layout.extend_from_slice(&operand.offset().to_le_bytes());
+        for stride in operand.strides() {
+            layout.extend_from_slice(&stride.to_le_bytes());
+        }
+    }
+    debug_assert_eq!(
+        layout.len(),
+        layout_struct_bytes(rank, outputs.len() + inputs.len())
+    );
+    Ok(FusedStridedLaunch {
+        launch,
+        len,
+        layout,
+    })
+}
+
+/// Validate `plan` and emit the contiguous (identity-view) entry: source, header, ABI
+/// manifest and artifact key.
 pub fn emit_fusion(plan: &FusionPlan) -> Result<EmittedFusion, Error> {
-    validate(plan)?;
+    emit(plan, FusionLayout::Contiguous)
+}
+
+/// Validate `plan` and emit the strided entry of `rank` axes, whose operand extents,
+/// strides and offsets are runtime arguments (see [`FusionLayout::Strided`] and
+/// [`plan_fused_strided`]).
+///
+/// # Errors
+///
+/// Every rejection of [`emit_fusion`], [`Error::RankOutOfRange`] for a rank above
+/// [`MAX_RANK`], and [`Error::FusionTooLarge`] when the by-value layout pushes the
+/// parameter block past [`MAX_FUSION_PARAMETER_BYTES`].
+pub fn emit_fusion_strided(plan: &FusionPlan, rank: u32) -> Result<EmittedFusion, Error> {
+    if rank as usize > MAX_RANK {
+        return Err(Error::RankOutOfRange);
+    }
+    emit(plan, FusionLayout::Strided { rank })
+}
+
+/// Bytes of the by-value `t4a_fused_layout` struct: `rank` extents, then per operand
+/// one offset and `rank` strides, all `long long` (so no padding).
+fn layout_struct_bytes(rank: u32, operands: usize) -> usize {
+    8 * (rank as usize + operands * (1 + rank as usize))
+}
+
+fn dtype_name(dtype: DType) -> &'static str {
+    match dtype {
+        DType::F32 => "f32",
+        DType::F64 => "f64",
+        DType::I32 => "i32",
+        DType::I64 => "i64",
+        DType::Bool => "bool",
+        DType::C32 => "c32",
+        DType::C64 => "c64",
+    }
+}
+
+fn parameters_of(plan: &FusionPlan, layout: FusionLayout) -> Vec<FusionParameter> {
+    let scalar = scalar_name(plan.dtype);
+    let mut parameters = Vec::new();
+    for output in 0..plan.outputs.len() {
+        parameters.push(FusionParameter {
+            name: format!("out{output}"),
+            kind: FusionParameterKind::Output,
+            c_type: format!("{scalar}*"),
+            size: 8,
+            align: 8,
+        });
+    }
+    for input in 0..plan.inputs {
+        parameters.push(FusionParameter {
+            name: format!("in{input}"),
+            kind: FusionParameterKind::Input,
+            c_type: format!("const {scalar}*"),
+            size: 8,
+            align: 8,
+        });
+    }
+    if let FusionLayout::Strided { rank } = layout {
+        let operands = plan.outputs.len() + plan.inputs as usize;
+        parameters.push(FusionParameter {
+            name: "layout".to_string(),
+            kind: FusionParameterKind::Layout,
+            c_type: "t4a_fused_layout".to_string(),
+            // Bounded by `MAX_RANK` and the parameter budget before it is narrowed.
+            size: layout_struct_bytes(rank, operands).min(u32::MAX as usize) as u32,
+            align: 8,
+        });
+    }
+    parameters.push(FusionParameter {
+        name: "len".to_string(),
+        kind: FusionParameterKind::Length,
+        c_type: "long long".to_string(),
+        size: 8,
+        align: 8,
+    });
+    parameters
+}
+
+/// The entry's parameter list as C++ text, shared by the prototype and the definition
+/// so the two can never disagree.
+fn parameter_list(parameters: &[FusionParameter]) -> String {
+    parameters
+        .iter()
+        .map(|parameter| format!("{} {}", parameter.c_type, parameter.name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn emit_header(plan: &FusionPlan, layout: FusionLayout, parameters: &[FusionParameter]) -> String {
+    let mut header = String::new();
+    header.push_str(
+        "// Generated by t4a-cuda-kernels: declarations of one fused element-wise entry.\n",
+    );
+    header.push_str(
+        "// Expects the definitions of t4a/abi.cuh before it; the emitted source embeds them.\n",
+    );
+    let layout_text = match layout {
+        FusionLayout::Contiguous => "contiguous".to_string(),
+        FusionLayout::Strided { rank } => format!("strided rank {rank}"),
+    };
+    header.push_str(&format!(
+        "// dtype {}, {} input(s), {} output(s), layout {layout_text}.\n",
+        dtype_name(plan.dtype),
+        plan.inputs,
+        plan.outputs.len(),
+    ));
+    header.push_str("#ifndef T4A_FUSED_ELEMENTWISE_H_\n#define T4A_FUSED_ELEMENTWISE_H_\n\n");
+    if let FusionLayout::Strided { rank } = layout {
+        let operands = plan.outputs.len() + plan.inputs as usize;
+        header.push_str(
+            "// One operand's runtime addressing: element offset of coordinate zero and one\n\
+             // signed element stride per axis (axis 0 fastest; zero broadcasts an input).\n\
+             typedef struct {\n  long long offset;\n",
+        );
+        if rank > 0 {
+            header.push_str(&format!("  long long strides[{rank}];\n"));
+        }
+        header.push_str("} t4a_fused_operand;\n\n");
+        header.push_str(
+            "// By-value runtime layout of every operand over one shared logical shape:\n\
+             // operand[0..outputs) are the outputs, then the inputs, in plan order.\n\
+             typedef struct {\n",
+        );
+        if rank > 0 {
+            header.push_str(&format!("  long long extents[{rank}];\n"));
+        }
+        header.push_str(&format!(
+            "  t4a_fused_operand operand[{operands}];\n}} t4a_fused_layout;\n\n"
+        ));
+        header.push_str(&format!(
+            "#if defined(__cplusplus)\n\
+             static_assert(sizeof(t4a_fused_operand) == {}, \"t4a_fused_operand size\");\n\
+             static_assert(sizeof(t4a_fused_layout) == {}, \"t4a_fused_layout size\");\n\
+             static_assert(alignof(t4a_fused_layout) == 8, \"t4a_fused_layout alignment\");\n\
+             #endif\n\n",
+            8 * (1 + rank as usize),
+            layout_struct_bytes(rank, operands),
+        ));
+    }
+    header.push_str(&format!(
+        "#if defined(__CUDACC__)\nextern \"C\" __global__ void {FUSION_ENTRY}({});\n#endif\n\n",
+        parameter_list(parameters)
+    ));
+    header.push_str("#endif  // T4A_FUSED_ELEMENTWISE_H_\n");
+    header
+}
+
+fn emit_abi_manifest(
+    plan: &FusionPlan,
+    layout: FusionLayout,
+    parameters: &[FusionParameter],
+) -> String {
+    // A contiguous entry has no classified rank: it is flat over `len`.
+    let (layout_name, rank) = match layout {
+        FusionLayout::Contiguous => ("contiguous", "null".to_string()),
+        FusionLayout::Strided { rank } => ("strided", rank.to_string()),
+    };
+    let mut text = String::new();
+    text.push_str("{\n");
+    text.push_str("  \"format\": \"t4a-fused-elementwise-manifest/1\",\n");
+    text.push_str(&format!("  \"entry\": \"{FUSION_ENTRY}\",\n"));
+    text.push_str(&format!("  \"abi_revision\": {},\n", crate::ABI_REVISION));
+    text.push_str(&format!("  \"dtype\": \"{}\",\n", dtype_name(plan.dtype)));
+    text.push_str(&format!("  \"layout\": \"{layout_name}\",\n"));
+    text.push_str(&format!("  \"rank\": {rank},\n"));
+    text.push_str(&format!("  \"inputs\": {},\n", plan.inputs));
+    text.push_str(&format!("  \"outputs\": {},\n", plan.outputs.len()));
+    text.push_str(&format!("  \"block\": {FLAT_BLOCK},\n"));
+    text.push_str("  \"index_width\": 64,\n");
+    text.push_str("  \"includes\": [],\n");
+    text.push_str(&format!(
+        "  \"parameter_bytes\": {},\n",
+        parameters.iter().map(|p| p.size as usize).sum::<usize>()
+    ));
+    text.push_str("  \"parameters\": [\n");
+    for (position, parameter) in parameters.iter().enumerate() {
+        let kind = match parameter.kind {
+            FusionParameterKind::Output => "output",
+            FusionParameterKind::Input => "input",
+            FusionParameterKind::Layout => "layout",
+            FusionParameterKind::Length => "length",
+        };
+        text.push_str(&format!(
+            "    {{\"name\": \"{}\", \"kind\": \"{kind}\", \"type\": \"{}\", \"size\": {}, \"align\": {}}}{}\n",
+            parameter.name,
+            parameter.c_type,
+            parameter.size,
+            parameter.align,
+            if position + 1 == parameters.len() { "" } else { "," },
+        ));
+    }
+    text.push_str("  ]\n}\n");
+    text
+}
+
+/// The address of operand `operand` at the decoded coordinates `c0..`, as one C++
+/// expression over the by-value layout argument.
+fn address_text(operand: usize, rank: u32) -> String {
+    let mut text = format!("layout.operand[{operand}].offset");
+    for axis in 0..rank {
+        text.push_str(&format!(
+            " + c{axis} * layout.operand[{operand}].strides[{axis}]"
+        ));
+    }
+    text
+}
+
+fn emit(plan: &FusionPlan, layout: FusionLayout) -> Result<EmittedFusion, Error> {
+    validate(plan, layout)?;
 
     let dtype = plan.dtype;
     let scalar = scalar_name(dtype);
-    let mut source = String::with_capacity(ABI_HEADER.len() + 256 * 48);
+    let parameters = parameters_of(plan, layout);
+    let header = emit_header(plan, layout, &parameters);
+    let abi_manifest = emit_abi_manifest(plan, layout, &parameters);
+
+    let mut source = String::with_capacity(ABI_HEADER.len() + header.len() + 256 * 48);
     source.push_str("// Generated by t4a-cuda-kernels: fused element-wise region.\n");
     source.push_str(
         "// The canonical helper definitions follow verbatim from the CUDA ABI header.\n",
     );
     source.push_str(ABI_HEADER);
     source.push('\n');
-    source.push_str("extern \"C\" __global__ void ");
-    source.push_str(FUSION_ENTRY);
-    source.push('(');
-    let mut first = true;
-    for output in 0..plan.outputs.len() {
-        if !first {
-            source.push_str(", ");
-        }
-        first = false;
-        source.push_str(&format!("{scalar}* out{output}"));
-    }
-    for input in 0..plan.inputs {
-        source.push_str(&format!(", const {scalar}* in{input}"));
-    }
+    source.push_str(&header);
+    source.push('\n');
+    source.push_str(&format!(
+        "extern \"C\" __global__ void {FUSION_ENTRY}({}) {{\n",
+        parameter_list(&parameters)
+    ));
     source.push_str(
-        ", long long len) {\n  const long long index = \
+        "  const long long index = \
          static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;\n  \
          if (index >= len) {\n    return;\n  }\n",
     );
+    let outputs = plan.outputs.len();
+    // Where operand `n` (outputs first, then inputs) is read or written.
+    let at = |operand: usize| match layout {
+        FusionLayout::Contiguous => "index".to_string(),
+        FusionLayout::Strided { .. } => format!("at{operand}"),
+    };
+    if let FusionLayout::Strided { rank } = layout {
+        // Decode the flat logical index, axis 0 fastest; the last axis takes the
+        // remaining quotient without a division.
+        match rank {
+            0 => {}
+            1 => source.push_str("  const long long c0 = index;\n"),
+            _ => {
+                source.push_str("  long long rest = index;\n");
+                for axis in 0..rank - 1 {
+                    source.push_str(&format!(
+                        "  const long long c{axis} = rest % layout.extents[{axis}];\n  \
+                         rest /= layout.extents[{axis}];\n"
+                    ));
+                }
+                source.push_str(&format!("  const long long c{} = rest;\n", rank - 1));
+            }
+        }
+        for operand in 0..outputs + plan.inputs as usize {
+            source.push_str(&format!(
+                "  const long long at{operand} = {};\n",
+                address_text(operand, rank)
+            ));
+        }
+    }
     for input in 0..plan.inputs {
-        source.push_str(&format!("  const {scalar} v{input} = in{input}[index];\n"));
+        source.push_str(&format!(
+            "  const {scalar} v{input} = in{input}[{}];\n",
+            at(outputs + input as usize)
+        ));
     }
     for (position, instruction) in plan.instructions.iter().enumerate() {
         // A comparison yields a mask, every other instruction a scalar.
@@ -312,7 +753,8 @@ pub fn emit_fusion(plan: &FusionPlan) -> Result<EmittedFusion, Error> {
     }
     for (output, operand) in plan.outputs.iter().enumerate() {
         source.push_str(&format!(
-            "  out{output}[index] = {};\n",
+            "  out{output}[{}] = {};\n",
+            at(output),
             operand_text(*operand, plan.inputs, dtype),
         ));
     }
@@ -334,11 +776,23 @@ pub fn emit_fusion(plan: &FusionPlan) -> Result<EmittedFusion, Error> {
     push_field(&mut material, &[dtype.tag() as u8]);
     push_field(&mut material, &plan.inputs.to_le_bytes());
     push_field(&mut material, &(plan.outputs.len() as u32).to_le_bytes());
+    // The layout classification: a tag, then the rank of a strided entry.
+    match layout {
+        FusionLayout::Contiguous => push_field(&mut material, &[0]),
+        FusionLayout::Strided { rank } => {
+            push_field(&mut material, &[1]);
+            push_field(&mut material, &rank.to_le_bytes());
+        }
+    }
     push_text(&mut material, &source);
 
     Ok(EmittedFusion {
         source,
+        header,
+        abi_manifest,
         manifest,
+        layout,
+        parameters,
         key: ArtifactKey { material },
     })
 }
@@ -370,7 +824,7 @@ pub(crate) fn push_text(material: &mut Vec<u8>, field: &str) {
     push_field(material, field.as_bytes());
 }
 
-fn validate(plan: &FusionPlan) -> Result<(), Error> {
+fn validate(plan: &FusionPlan, layout: FusionLayout) -> Result<(), Error> {
     if plan.outputs.is_empty() || plan.inputs == 0 {
         return Err(Error::FusionEmpty);
     }
@@ -385,11 +839,24 @@ fn validate(plan: &FusionPlan) -> Result<(), Error> {
     if plan.instructions.len() > MAX_FUSION_INSTRUCTIONS {
         return Err(Error::FusionTooLarge);
     }
-    // One pointer per input and per output, plus the element count.
-    let parameters = (plan.inputs as usize)
+    // One pointer per input and per output, plus the element count, plus the
+    // by-value layout of a strided entry (`rank` extents and, per operand, an offset
+    // and `rank` strides, each eight bytes).
+    let operands = (plan.inputs as usize)
         .checked_add(plan.outputs.len())
-        .and_then(|count| count.checked_add(1))
+        .ok_or(Error::FusionTooLarge)?;
+    let layout_bytes = match layout {
+        FusionLayout::Contiguous => Some(0),
+        FusionLayout::Strided { rank } => operands
+            .checked_mul(1 + rank as usize)
+            .and_then(|words| words.checked_add(rank as usize))
+            .and_then(|words| words.checked_mul(8)),
+    }
+    .ok_or(Error::FusionTooLarge)?;
+    let parameters = operands
+        .checked_add(1)
         .and_then(|count| count.checked_mul(8))
+        .and_then(|bytes| bytes.checked_add(layout_bytes))
         .ok_or(Error::FusionTooLarge)?;
     if parameters > MAX_FUSION_PARAMETER_BYTES {
         return Err(Error::FusionTooLarge);

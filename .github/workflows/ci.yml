@@ -100,3 +100,19 @@ jobs:
           nvcc -std=c++17 -cubin -arch=sm_80 --fmad=false -I cuda/include \
             -o /tmp/cubins/cbrng_kernels.cubin tests/cuda/cbrng_kernels.cu
           echo "compiled tests/cuda/cbrng_kernels.cu"
+
+      # The fused-expression emitter's output (issue #74): every golden case of
+      # tests/fusion_golden.rs (each eligible op and dtype, every layout variant,
+      # the special literals) written out as a standalone source and compiled with
+      # no include path, as an NVRTC/NVCC consumer would.
+      - name: Compile every emitted fused source with nvcc
+        run: |
+          set -eu
+          T4A_FUSION_EMIT_DIR=/tmp/fused cargo test -j 4 --locked --test fusion_golden
+          count=0
+          for src in /tmp/fused/*.cu; do
+            nvcc -std=c++17 -cubin -arch=sm_80 -o "${src%.cu}.cubin" "$src"
+            count=$((count + 1))
+          done
+          echo "compiled $count emitted fused sources"
+          test "$count" -gt 0

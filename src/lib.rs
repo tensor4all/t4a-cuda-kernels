@@ -25,9 +25,10 @@ pub mod metal;
 pub mod specialization;
 
 pub use fusion::{
-    artifact_key, emit_fusion, plan_fused, ArtifactKey, EmittedFusion, FusionInstruction,
-    FusionManifest, FusionOp, FusionOperand, FusionPlan, FUSION_ENTRY, MAX_FUSION_INSTRUCTIONS,
-    MAX_FUSION_PARAMETER_BYTES,
+    artifact_key, emit_fusion, emit_fusion_strided, plan_fused, plan_fused_strided, ArtifactKey,
+    EmittedFusion, FusedStridedLaunch, FusionInstruction, FusionLayout, FusionManifest, FusionOp,
+    FusionOperand, FusionParameter, FusionParameterKind, FusionPlan, FUSION_ENTRY,
+    MAX_FUSION_INSTRUCTIONS, MAX_FUSION_PARAMETER_BYTES,
 };
 pub use specialization::{
     entry_classification, module_artifact_key, specialization_artifact_key, AlgorithmConfig,

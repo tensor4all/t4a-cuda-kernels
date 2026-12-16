@@ -1138,6 +1138,38 @@ extern "C" __global__ void t4a_fused_elementwise(
   `sin`, `cos`, `tanh`, `sqrt`, `rsqrt`, `expm1`, `log1p`, `erf`, `pow`) and the scaled complex division are not
   bit-exact between two launches even with `--fmad=false`. The option string is part of the artifact key.
 
+### Strided variant (issue #74)
+
+`emit_fusion_strided(plan, rank)` emits the same entry name with runtime layouts:
+
+```c
+typedef struct { long long offset; long long strides[R]; } t4a_fused_operand;
+typedef struct { long long extents[R]; t4a_fused_operand operand[N]; } t4a_fused_layout;
+
+extern "C" __global__ void t4a_fused_elementwise(
+    T* out0, ..., const T* in0, ..., t4a_fused_layout layout, long long len);
+```
+
+- `R` is the emitted rank (0 ≤ R ≤ `T4A_CUDA_MAX_RANK`; the arrays are omitted at
+  rank 0) and `N` the number of operands, outputs first, then inputs, in plan order.
+  Every field is a `long long`: the struct is `8 * (R + N * (R + 1))` bytes, 8-byte
+  aligned, with no padding, and the emitted header asserts its size.
+- All operands share `layout.extents` (axis 0 fastest). Operand `n` at logical
+  coordinate `c` is element `operand[n].offset + sum(c[k] * operand[n].strides[k])` of
+  its buffer. `len` is the product of the extents. The extents, strides and offsets are
+  runtime values: one compiled artifact serves every shape, stride and offset of that
+  rank; only the rank and the plan enter the source and the key.
+- Inputs may broadcast (stride zero), and strides may be negative. Every operand
+  must stay inside its allocation. Each output must be injective (no two logical
+  elements of that output may alias), and outputs must be pairwise disjoint and
+  disjoint from the inputs. Full output injectivity and disjointness are caller
+  contracts that `plan_fused_strided` does not validate. The planner returns the
+  flat launch geometry over `len` and the exact `layout` argument bytes.
+- `EmittedFusion::header()` is the typedefs above plus the prototype (under
+  `__CUDACC__`), and `EmittedFusion::abi_manifest()` is the machine-readable JSON
+  description of the entry and its parameters (name, kind, C type, size, alignment).
+  Both exist for the contiguous variant as well, which has no `layout` parameter.
+
 ## Overlap and aliasing
 
 - Gather writes only its destination: the destination must be disjoint from the

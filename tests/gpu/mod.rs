@@ -296,7 +296,26 @@ const _: () = assert!(
 impl Slot {
     fn store<T: Copy>(value: &T) -> Slot {
         assert!(std::mem::align_of::<T>() <= 16);
-        let bytes = as_bytes(std::slice::from_ref(value));
+        Slot::bytes(as_bytes(std::slice::from_ref(value)))
+    }
+
+    /// Argument bytes for `cuLaunchKernel`'s `kernelParams`: the inline buffer,
+    /// or this argument's own buffer when it did not fit.
+    fn as_mut_ptr(&mut self) -> *mut c_void {
+        match &mut self.large {
+            Some(chunks) => chunks.as_mut_ptr().cast::<u8>().cast::<c_void>(),
+            None => self.inline.as_mut_ptr().cast::<c_void>(),
+        }
+    }
+
+    pub fn i32(value: i32) -> Slot {
+        Slot::store(&value)
+    }
+
+    /// A by-value argument given as its exact bytes (an emitted struct such as the
+    /// fused entry's `t4a_fused_layout`, which has no Rust mirror type). The
+    /// storage is 16-byte aligned, which covers every emitted struct's alignment.
+    pub fn bytes(bytes: &[u8]) -> Slot {
         if bytes.len() <= SLOT_BYTES {
             let mut slot = Slot {
                 inline: [0u8; SLOT_BYTES],
@@ -313,19 +332,6 @@ impl Slot {
             inline: [0u8; SLOT_BYTES],
             large: Some(chunks),
         }
-    }
-
-    /// Argument bytes for `cuLaunchKernel`'s `kernelParams`: the inline buffer,
-    /// or this argument's own buffer when it did not fit.
-    fn as_mut_ptr(&mut self) -> *mut c_void {
-        match &mut self.large {
-            Some(chunks) => chunks.as_mut_ptr().cast::<u8>().cast::<c_void>(),
-            None => self.inline.as_mut_ptr().cast::<c_void>(),
-        }
-    }
-
-    pub fn i32(value: i32) -> Slot {
-        Slot::store(&value)
     }
 
     pub fn i64(value: i64) -> Slot {

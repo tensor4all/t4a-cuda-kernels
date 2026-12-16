@@ -14,6 +14,12 @@ use t4a_cuda_kernels::{
 
 const SENTINEL: u8 = 0xCD;
 
+/// Recorded counter value (t4a-cuda-kernels#76): a split reduction is two physical
+/// launches — one partials pass and one combine pass — and the final-chunk remainder
+/// does not add a third. Counted at the harness's `cuLaunchKernel` call site, not from
+/// the plan's pass count.
+const SPLIT_REDUCTION_LAUNCHES: usize = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 struct C64 {
@@ -905,9 +911,7 @@ fn launch_counts_follow_the_plan() {
     let function = session.function("t4a_cuda_reduce");
     // A direct reduction is one launch, a split reduction two.
     let short: Vec<f64> = (0..64).map(|index| index as f64).collect();
-    let long: Vec<f64> = (0..2048).map(|index| index as f64).collect();
     let in_short = Layout::compact(&[64]).unwrap();
-    let in_long = Layout::compact(&[2048]).unwrap();
     let out_layout = Layout::compact(&[1]).unwrap();
 
     let src = upload(&session, &short);
@@ -939,65 +943,94 @@ fn launch_counts_follow_the_plan() {
     launch(function, &plan, session.stream(), &mut slots);
     assert_eq!(launches(), before + 1);
 
-    let src = upload(&session, &long);
-    let plan = plan_reduction(
-        DType::F64,
-        ReduceOp::Sum,
-        &out_layout,
-        1,
-        &in_long,
-        2048,
-        0,
-        32,
-    )
-    .unwrap();
-    match plan {
-        ReductionPlan::Split {
+    // Split reduction: 2048 divides into eight chunks of 256, while 513 splits into two
+    // chunks of 256 so its final chunk is a one-element remainder. Either way, pass 1
+    // covers every chunk — remainder included — in one launch.
+    for len in [2048i64, 513] {
+        let values: Vec<f64> = (0..len).map(|index| index as f64).collect();
+        let src = upload(&session, &values);
+        let in_layout = Layout::compact(&[len]).unwrap();
+        let plan = plan_reduction(
+            DType::F64,
+            ReduceOp::Sum,
+            &out_layout,
+            1,
+            &in_layout,
+            len,
+            0,
+            32,
+        )
+        .unwrap();
+        let ReductionPlan::Split {
             pass1,
             pass2,
             combine_strategy,
             ..
-        } => {
-            let before = launches();
-            let partials = sentinel(&session, 8 * 8);
-            let split = split_policy(2048, 32).unwrap().unwrap();
-            let partials_layout = Layout::compact(&[split.splits]).unwrap();
-            let mut slots1 = partials_slots(
-                &partials,
-                &src,
-                DType::F64,
-                ReduceOp::Sum,
-                &CLayout::new(&partials_layout),
-                &CLayout::new(&in_long),
-                0,
-                1,
-                split.splits,
-                split.chunk_len,
-            );
-            launch_async(
-                session.function("t4a_cuda_reduce_partials"),
-                &pass1,
-                session.stream(),
-                &mut slots1,
-            );
-            let mut slots2 = reduce_slots(
-                &dst,
-                &partials,
-                DType::F64,
-                ReduceOp::Sum,
-                combine_strategy,
-                &CLayout::new(&out_layout),
-                &CLayout::new(&partials_layout),
-                0,
-                1,
-            );
-            launch_async(function, &pass2, session.stream(), &mut slots2);
-            assert_eq!(launches(), before + 2);
-            pub_sync(session.stream());
-            let expected: f64 = long.iter().sum();
-            assert!(approx(download::<f64>(&session, &dst, 1)[0], expected));
-        }
-        other => panic!("expected a split plan, got {other:?}"),
+        } = plan
+        else {
+            panic!("len {len} must split");
+        };
+        let split = split_policy(len, 32).unwrap().unwrap();
+        let remainder = len - split.chunk_len * split.splits;
+        assert_eq!(
+            remainder,
+            if len == 513 { 1 } else { 0 },
+            "len {len} must have the intended final-chunk remainder"
+        );
+        let partials_layout = Layout::compact(&[split.splits]).unwrap();
+        let partials = sentinel(&session, split.splits as usize * 8);
+        let out = sentinel(&session, 8);
+        let before = launches();
+        let mut slots1 = partials_slots(
+            &partials,
+            &src,
+            DType::F64,
+            ReduceOp::Sum,
+            &CLayout::new(&partials_layout),
+            &CLayout::new(&in_layout),
+            0,
+            1,
+            split.splits,
+            split.chunk_len,
+        );
+        launch_async(
+            session.function("t4a_cuda_reduce_partials"),
+            &pass1,
+            session.stream(),
+            &mut slots1,
+        );
+        let mut slots2 = reduce_slots(
+            &out,
+            &partials,
+            DType::F64,
+            ReduceOp::Sum,
+            combine_strategy,
+            &CLayout::new(&out_layout),
+            &CLayout::new(&partials_layout),
+            0,
+            1,
+        );
+        launch_async(function, &pass2, session.stream(), &mut slots2);
+        assert_eq!(
+            launches(),
+            before + SPLIT_REDUCTION_LAUNCHES,
+            "len {len}: one partials pass plus one combine pass, final-chunk remainder included"
+        );
+        pub_sync(session.stream());
+        let expected: f64 = values.iter().sum();
+        assert!(
+            approx(download::<f64>(&session, &out, 1)[0], expected),
+            "len {len}"
+        );
+        // The last partial is the remainder chunk alone, so the remainder is executed,
+        // not dropped by the chunk loop.
+        let partials_out = download::<f64>(&session, &partials, split.splits as usize);
+        let last_start = split.chunk_len * (split.splits - 1);
+        let last: f64 = values[last_start as usize..].iter().sum();
+        assert!(
+            approx(partials_out[split.splits as usize - 1], last),
+            "len {len}: the final chunk's partial"
+        );
     }
 }
 

@@ -3096,16 +3096,13 @@ fn every_pinned_tenferro_cuda_kernel_resolves_to_an_entry() {
         "docs/kernel-inventory.md and the pinned mapping disagree"
     );
 
-    // Reverse direction: every fast entry is either launched by the baseline or is
-    // one of the consolidated entries the ABI added for it (`div`: tenferro's
-    // `div_float` is an arm of `t4a_cuda_binary`, so the flat `div` entry is unused).
-    // Revision 11's entries are ABI-introduced: the pinned inventory is tenferro's
-    // historical kernel list and does not name a layout-taking triangle view or a
-    // window write. Revision 15's layout-taking elementwise entries are
-    // ABI-introduced too: the baseline staged every strided operand. So are revision
-    // 16's tiled twins of two of them.
+    // Reverse direction: every fast entry is either mapped from the pinned baseline
+    // inventory or introduced by later ABI revisions. Revision 11's entries are
+    // ABI-introduced: the pinned inventory is tenferro's historical kernel list and
+    // does not name a layout-taking triangle view or a window write. Revision 15's
+    // layout-taking elementwise entries, revision 16's tiled twins, and revision 18's
+    // softmax/norm row families are ABI-introduced too.
     let without_baseline = [
-        "t4a_cuda_div",
         "t4a_cuda_tril_view",
         "t4a_cuda_triu_view",
         "t4a_cuda_dynamic_update_slice",
@@ -3141,6 +3138,134 @@ fn every_pinned_tenferro_cuda_kernel_resolves_to_an_entry() {
             used || without_baseline.contains(&name),
             "{} has no baseline kernel mapping and is not listed as ABI-introduced",
             entry.name()
+        );
+    }
+}
+
+#[test]
+fn every_inventory_symbol_is_mapped_ported_or_excluded() {
+    let document = include_str!("../docs/kernel-inventory.md");
+    let json = include_str!("../docs/kernel-inventory.json");
+    let names = exported_names();
+    let header = t4a_cuda_kernels::source::ABI_HEADER;
+    let all_sources: String = t4a_cuda_kernels::source::MODULES
+        .iter()
+        .map(|module| module.source)
+        .collect();
+
+    let mut total = 0usize;
+    let mut entries = 0usize;
+    let mut helpers = 0usize;
+    let mut ported = 0usize;
+    let mut excluded = 0usize;
+    let mut md_rows: Vec<(String, String, String)> = Vec::new();
+
+    for line in document.lines() {
+        if !line.starts_with("| `") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+        // Leading empty + 5 columns + trailing empty.
+        assert!(
+            cols.len() >= 7,
+            "inventory row missing Status or Target/Reason columns: {line}"
+        );
+        let symbol = cols[1].trim_matches('`');
+        let kind = cols[2];
+        let status = cols[4];
+        let detail = cols[5];
+        assert!(
+            matches!(kind, "entry" | "macro_entry" | "helper"),
+            "{symbol}: unexpected kind {kind}"
+        );
+        assert!(
+            matches!(status, "ported" | "excluded"),
+            "{symbol}: status must be `ported` or `excluded`, got {status:?}"
+        );
+        assert!(
+            !detail.is_empty(),
+            "{symbol}: Target / Reason must not be empty"
+        );
+        // Every `t4a_cuda_*` symbol referenced in the target/reason must exist in the crate
+        // (exported CUDA entry, `_any` twin, ABI header helper, or kernel translation unit).
+        for token in detail.split('`').skip(1).step_by(2) {
+            if let Some(base) = token.strip_prefix("t4a_cuda_") {
+                let ident: String = base
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                let full = format!("t4a_cuda_{ident}");
+                assert!(
+                    names.contains(&full.as_str())
+                        || header.contains(&full)
+                        || all_sources.contains(&full),
+                    "{symbol}: referenced CUDA symbol `{full}` does not exist in crate sources"
+                );
+            }
+        }
+        total += 1;
+        if kind == "helper" {
+            helpers += 1;
+        } else {
+            entries += 1;
+        }
+        if status == "ported" {
+            ported += 1;
+        } else {
+            excluded += 1;
+        }
+        md_rows.push((symbol.to_string(), kind.to_string(), status.to_string()));
+    }
+
+    assert_eq!(entries, PINNED_INVENTORY_ROWS);
+    assert_eq!(helpers, 40);
+    assert_eq!(total, 213);
+    assert_eq!(ported, 208);
+    assert_eq!(excluded, 5);
+
+    // Cross-check docs/kernel-inventory.json against docs/kernel-inventory.md without
+    // adding a JSON parser dependency: extract each function object's (name, kind, status).
+    let mut json_rows: Vec<(String, String, String)> = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_kind: Option<String> = None;
+    for raw in json.lines() {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("\"name\": \"") {
+            cur_name = Some(rest.trim_end_matches([',', '"']).to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("\"kind\": \"") {
+            cur_kind = Some(rest.trim_end_matches([',', '"']).to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("\"status\": \"") {
+            if let (Some(name), Some(kind)) = (cur_name.take(), cur_kind.take()) {
+                let status = rest.trim_end_matches([',', '"']).to_string();
+                json_rows.push((name, kind, status));
+            }
+        }
+    }
+    assert_eq!(
+        json_rows, md_rows,
+        "docs/kernel-inventory.json and docs/kernel-inventory.md must agree on every symbol"
+    );
+}
+
+#[test]
+fn readme_lists_every_supported_entry() {
+    let readme = include_str!("../README.md");
+    for entry in Entry::ALL {
+        let symbol = entry.name();
+        assert!(
+            readme.contains(&format!("`{symbol}`")),
+            "README.md does not list CUDA entry `{symbol}`"
+        );
+    }
+    assert!(
+        readme.contains(&format!("`{}`", t4a_cuda_kernels::FUSION_ENTRY)),
+        "README.md does not list fusion entry `{}`",
+        t4a_cuda_kernels::FUSION_ENTRY
+    );
+    for &(_, symbol) in t4a_cuda_kernels::metal::SYMBOLS {
+        assert!(
+            readme.contains(&format!("`{symbol}`")),
+            "README.md does not list Metal entry `{symbol}`"
         );
     }
 }

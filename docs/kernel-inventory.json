@@ -1,7 +1,7 @@
 {
   "source_repository": "tensor4all/tenferro-rs",
   "source_commit": "14bc1ab933e3c7a9c966e08355670331ab9d993c",
-  "status": "inventory; not implemented or GPU-tested",
+  "status": "mapped against CUDA ABI revision 18: 208 ported, 5 excluded across 213 inventory symbols",
   "files": [
     {
       "path": "crates/tenferro-gpu/src/kernels/elementwise.rs",
@@ -10,339 +10,654 @@
         {
           "name": "broadcast_source_index",
           "line": 58,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "combined_strided_body / combined_strided_body_any (cuda/src/elementwise.cu)",
+            "reason": "Broadcast axes are encoded as stride-0 per-axis strides in t4a_cuda_layout / t4a_cuda_layout_any."
+          }
         },
         {
           "name": "broadcast_multiply_float",
           "line": 103,
           "kind": "macro_entry",
-          "macro": "broadcast_multiply_kernel"
+          "macro": "broadcast_multiply_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_combined_strided / _any (T4A_CUDA_STRIDED_MUL, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_combined_strided (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "broadcast_multiply_complex",
           "line": 104,
           "kind": "macro_entry",
-          "macro": "broadcast_multiply_kernel"
+          "macro": "broadcast_multiply_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_combined_strided / _any (T4A_CUDA_STRIDED_MUL, C32/C64)",
+            "reason": "Consolidated into t4a_cuda_combined_strided (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "broadcast_multiply_int",
           "line": 106,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_combined_strided / _any (T4A_CUDA_STRIDED_MUL, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_combined_strided with wrapping integer multiply (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "axpby_strided_source_float",
           "line": 200,
           "kind": "macro_entry",
-          "macro": "axpby_strided_source_kernel"
+          "macro": "axpby_strided_source_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_combined_strided / _any (T4A_CUDA_STRIDED_AXPBY, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_combined_strided (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "axpby_strided_source_complex",
           "line": 201,
           "kind": "macro_entry",
-          "macro": "axpby_strided_source_kernel"
+          "macro": "axpby_strided_source_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_combined_strided / _any (T4A_CUDA_STRIDED_AXPBY, C32/C64)",
+            "reason": "Consolidated into t4a_cuda_combined_strided (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "add_complex",
           "line": 203,
           "kind": "macro_entry",
-          "macro": "binary_float_complex_kernel"
+          "macro": "binary_float_complex_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_add (C32/C64)",
+            "reason": "Ported in cuda/src/arithmetic.cu."
+          }
         },
         {
           "name": "add_float",
           "line": 203,
           "kind": "macro_entry",
-          "macro": "binary_float_complex_kernel"
+          "macro": "binary_float_complex_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_add (F32/F64)",
+            "reason": "Ported in cuda/src/arithmetic.cu."
+          }
         },
         {
           "name": "sub_complex",
           "line": 204,
           "kind": "macro_entry",
-          "macro": "binary_float_complex_kernel"
+          "macro": "binary_float_complex_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_sub (C32/C64)",
+            "reason": "Ported in cuda/src/arithmetic.cu."
+          }
         },
         {
           "name": "sub_float",
           "line": 204,
           "kind": "macro_entry",
-          "macro": "binary_float_complex_kernel"
+          "macro": "binary_float_complex_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_sub (F32/F64)",
+            "reason": "Ported in cuda/src/arithmetic.cu."
+          }
         },
         {
           "name": "mul_complex",
           "line": 205,
           "kind": "macro_entry",
-          "macro": "binary_float_complex_kernel"
+          "macro": "binary_float_complex_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_mul (C32/C64)",
+            "reason": "Ported in cuda/src/arithmetic.cu using t4a_cuda_mul_unfused."
+          }
         },
         {
           "name": "mul_float",
           "line": 205,
           "kind": "macro_entry",
-          "macro": "binary_float_complex_kernel"
+          "macro": "binary_float_complex_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_mul (F32/F64)",
+            "reason": "Ported in cuda/src/arithmetic.cu using t4a_cuda_mul_unfused."
+          }
         },
         {
           "name": "div_float",
           "line": 208,
           "kind": "macro_entry",
-          "macro": "binary_float_kernel"
+          "macro": "binary_float_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_div (F32/F64)",
+            "reason": "Ported in cuda/src/arithmetic.cu (BinaryOp::Div serves scalar-side division only)."
+          }
         },
         {
           "name": "add_int",
           "line": 210,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_add (I32/I64)",
+            "reason": "Ported in cuda/src/arithmetic.cu with wrapping two's-complement addition."
+          }
         },
         {
           "name": "sub_int",
           "line": 217,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_sub (I32/I64)",
+            "reason": "Ported in cuda/src/arithmetic.cu with wrapping two's-complement subtraction."
+          }
         },
         {
           "name": "mul_int",
           "line": 224,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_mul (I32/I64)",
+            "reason": "Ported in cuda/src/arithmetic.cu with wrapping two's-complement multiplication."
+          }
         },
         {
           "name": "scalar_div_float",
           "line": 254,
           "kind": "macro_entry",
-          "macro": "scalar_binary_float_kernel"
+          "macro": "scalar_binary_float_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_DIV, SCALAR_LHS/RHS, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_binary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "scalar_pow_float",
           "line": 255,
           "kind": "macro_entry",
-          "macro": "scalar_binary_float_kernel"
+          "macro": "scalar_binary_float_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_POW, SCALAR_LHS/RHS, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_binary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "scalar_rem_float",
           "line": 262,
           "kind": "macro_entry",
-          "macro": "scalar_binary_float_kernel"
+          "macro": "scalar_binary_float_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_REM, SCALAR_LHS/RHS, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_binary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "scalar_real_complex_binary",
           "line": 264,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_MIXED_{ADD,SUB,MUL,DIV}, SCALAR_LHS/RHS, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_binary (mixed_real_complex_body, cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "scalar_div_int_checked",
           "line": 332,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_DIV_CHECKED, SCALAR_LHS/RHS, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_binary with explicit sticky status word (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "scalar_rem_int_checked",
           "line": 366,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_REM_CHECKED, SCALAR_LHS/RHS, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_binary with explicit sticky status word (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "div_int_checked",
           "line": 401,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_DIV_CHECKED, SCALAR_BOTH, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_binary with explicit sticky status word (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "rem_float",
           "line": 419,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_REM, SCALAR_BOTH, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_binary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "rem_int_checked",
           "line": 428,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_REM_CHECKED, SCALAR_BOTH, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_binary with explicit sticky status word (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "neg_complex",
           "line": 446,
           "kind": "macro_entry",
-          "macro": "unary_both_kernel"
+          "macro": "unary_both_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_NEG, C32/C64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "neg_float",
           "line": 446,
           "kind": "macro_entry",
-          "macro": "unary_both_kernel"
+          "macro": "unary_both_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_NEG, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "neg_int",
           "line": 447,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_NEG, I32/I64 wrapping)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "exp_float",
           "line": 453,
           "kind": "macro_entry",
-          "macro": "unary_float_kernel"
+          "macro": "unary_float_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_EXP, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "log_float",
           "line": 454,
           "kind": "macro_entry",
-          "macro": "unary_float_kernel"
+          "macro": "unary_float_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_LOG, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "sin_float",
           "line": 455,
           "kind": "macro_entry",
-          "macro": "unary_float_kernel"
+          "macro": "unary_float_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_SIN, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "cos_float",
           "line": 456,
           "kind": "macro_entry",
-          "macro": "unary_float_kernel"
+          "macro": "unary_float_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_COS, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "tanh_float",
           "line": 457,
           "kind": "macro_entry",
-          "macro": "unary_float_kernel"
+          "macro": "unary_float_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_TANH, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "sqrt_float",
           "line": 458,
           "kind": "macro_entry",
-          "macro": "unary_float_kernel"
+          "macro": "unary_float_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_SQRT, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "rsqrt_float",
           "line": 460,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_RSQRT, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "expm1_float",
           "line": 467,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_EXPM1, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "log1p_float",
           "line": 474,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_LOG1P, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "erf_float",
           "line": 481,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_ERF, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "abs_float",
           "line": 488,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_ABS, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "abs_complex32",
           "line": 496,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_ABS, F32 <- C32)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "abs_complex64",
           "line": 503,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_ABS, F64 <- C64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "abs_int",
           "line": 510,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_ABS, I32/I64 wrapping)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "sign_float",
           "line": 523,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_SIGN, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "sign_complex",
           "line": 541,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_SIGN, C32/C64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "sign_int",
           "line": 554,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_SIGN, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "maximum_float",
           "line": 569,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_MAX, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_binary with NaN-propagating t4a_cuda_nan_max (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "maximum_int",
           "line": 576,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_MAX, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_binary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "minimum_float",
           "line": 585,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_MIN, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_binary with NaN-propagating t4a_cuda_nan_min (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "minimum_int",
           "line": 592,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_MIN, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_binary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "pow_float",
           "line": 601,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_POW, SCALAR_BOTH, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_binary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "pow_int_checked",
           "line": 608,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_POW_CHECKED, SCALAR_BOTH, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_binary with explicit sticky status word (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "scalar_pow_int_checked",
           "line": 637,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_POW_CHECKED, SCALAR_LHS/RHS, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_binary with explicit sticky status word (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "compare_float_bool",
           "line": 682,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_compare (F32/F64)",
+            "reason": "Ported in cuda/src/elementwise.cu."
+          }
         },
         {
           "name": "compare_int_bool",
           "line": 704,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_compare (I32/I64)",
+            "reason": "Ported in cuda/src/elementwise.cu."
+          }
         },
         {
           "name": "select_bool_float",
           "line": 721,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_select (F32/F64)",
+            "reason": "Ported in cuda/src/elementwise.cu."
+          }
         },
         {
           "name": "select_bool_int",
           "line": 732,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_select (I32/I64)",
+            "reason": "Ported in cuda/src/elementwise.cu."
+          }
         },
         {
           "name": "clamp_float",
           "line": 743,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_clamp (F32/F64)",
+            "reason": "Ported in cuda/src/elementwise.cu."
+          }
         },
         {
           "name": "conj_complex",
           "line": 750,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_unary (T4A_CUDA_UNARY_CONJ, C32/C64)",
+            "reason": "Consolidated into t4a_cuda_unary (cuda/src/elementwise.cu)."
+          }
         },
         {
           "name": "complex_div_abs",
           "line": 759,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_abs (cuda/include/t4a/abi.cuh)",
+            "reason": "Device helper for scaled complex division (cuda/include/t4a/abi.cuh)."
+          }
         },
         {
           "name": "complex_div_sign",
           "line": 769,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_signed_unit (cuda/include/t4a/abi.cuh)",
+            "reason": "Sign-of-zero preserving unit helper for complex division (cuda/include/t4a/abi.cuh)."
+          }
         },
         {
           "name": "complex_div_term",
           "line": 782,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_complex_div_term (cuda/include/t4a/abi.cuh)",
+            "reason": "Baudin-Smith complex division term helper (cuda/include/t4a/abi.cuh)."
+          }
         },
         {
           "name": "div_complex_parts",
           "line": 803,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_DIV_COMPLEX, C32/C64)",
+            "reason": "Ported in cuda/src/elementwise.cu, which calls the helper t4a_cuda_div_complex_parts_at defined in cuda/include/t4a/abi.cuh."
+          }
         },
         {
           "name": "complex_div_parts_at",
           "line": 819,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_div_complex_parts_at (cuda/include/t4a/abi.cuh)",
+            "reason": "Scale-robust complex division helper shared by t4a_cuda_binary and the fused emitter."
+          }
         }
       ]
     },
@@ -353,187 +668,352 @@
         {
           "name": "strided_view_offset_from_tensor",
           "line": 8,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_decode / t4a_cuda_decode_any (cuda/include/t4a/abi.cuh)",
+            "reason": "Signed-stride logical-to-element address decoder."
+          }
         },
         {
           "name": "fill_zero_kernel",
           "line": 27,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_fill_zero",
+            "reason": "Ported for all 7 dtypes in cuda/src/movement.cu."
+          }
         },
         {
           "name": "fill_zero_view_kernel",
           "line": 40,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_fill_zero_view / _any",
+            "reason": "Ported for all 7 dtypes in cuda/src/movement.cu."
+          }
         },
         {
           "name": "copy_bool_kernel",
           "line": 63,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_copy_exact",
+            "reason": "Generalised to bit-preserving copy across all 7 dtypes in cuda/src/movement.cu."
+          }
         },
         {
           "name": "scale_in_place_float_kernel",
           "line": 73,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_MUL, SCALAR_RHS, out == lhs, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_binary (docs/design/slice-remaining-families.md \u00a71)."
+          }
         },
         {
           "name": "scale_in_place_complex_kernel",
           "line": 91,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_binary (T4A_CUDA_BINARY_MUL, SCALAR_RHS, out == lhs, C32/C64)",
+            "reason": "Consolidated into t4a_cuda_binary (docs/design/slice-remaining-families.md \u00a71)."
+          }
         },
         {
           "name": "materialize_strided_kernel",
           "line": 102,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_materialize_strided / _any",
+            "reason": "Ported for all 7 dtypes with runtime layout metadata in cuda/src/movement.cu."
+          }
         },
         {
           "name": "materialize_strided_comptime_layout_kernel",
           "line": 133,
           "kind": "entry",
           "cuda_port": {
-            "status": "excluded_webgpu_metal_only",
-            "replacement": "materialize_strided_kernel",
-            "reason": "CUDA uses runtime layout metadata; retain classified rank and algorithm configuration."
+            "status": "excluded",
+            "target": "Replaced by t4a_cuda_materialize_strided / _any",
+            "reason": "WebGPU/Metal-only baked-layout twin (cuda/src/movement.cu L11-12); CUDA uses runtime layout metadata per docs/design/cubecl-performance-parity.md."
           }
         },
         {
           "name": "tiled_transpose_kernel",
           "line": 164,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_tiled_transpose",
+            "reason": "Ported for all 7 dtypes with classified tile config in cuda/src/movement.cu."
+          }
         },
         {
           "name": "tiled_transpose_comptime_layout_kernel",
           "line": 227,
           "kind": "entry",
           "cuda_port": {
-            "status": "excluded_webgpu_metal_only",
-            "replacement": "tiled_transpose_kernel",
-            "reason": "CUDA uses runtime layout metadata; retain classified rank and algorithm configuration."
+            "status": "excluded",
+            "target": "Replaced by t4a_cuda_tiled_transpose",
+            "reason": "WebGPU/Metal-only baked-layout twin (cuda/src/movement.cu L11-12); CUDA uses runtime extents/offset with classified tile config."
           }
         },
         {
           "name": "contiguous_to_view_kernel",
           "line": 284,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_contiguous_to_view / _any",
+            "reason": "Ported for all 7 dtypes in cuda/src/movement.cu."
+          }
         },
         {
           "name": "strided_to_strided_kernel",
           "line": 299,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_strided_to_strided / _any",
+            "reason": "Ported for all 7 dtypes in cuda/src/movement.cu."
+          }
         },
         {
           "name": "broadcast_in_dim_kernel",
           "line": 327,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_broadcast_in_dim / _any",
+            "reason": "Ported for all 7 dtypes with runtime dimension map in cuda/src/movement.cu (ABI revision 10)."
+          }
         },
         {
           "name": "convert_float_to_float",
           "line": 351,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "convert_numeric",
           "line": 358,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "convert_numeric_to_bool",
           "line": 365,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "convert_bool_to_numeric",
           "line": 376,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "convert_numeric_to_complex_raw",
           "line": 383,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "convert_bool_to_complex_raw",
           "line": 391,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "convert_complex_to_numeric",
           "line": 399,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "convert_complex_raw_to_bool",
           "line": 406,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "validate_real_cast",
           "line": 419,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_validate_real_cast",
+            "reason": "Ported in cuda/src/validation.cu with explicit device status buffer."
+          }
         },
         {
           "name": "extract_invalid_real_cast",
           "line": 447,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_extract_invalid_real_cast",
+            "reason": "Ported in cuda/src/validation.cu."
+          }
         },
         {
           "name": "convert_c32_to_f32",
           "line": 462,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "convert_c32_to_f64",
           "line": 469,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "convert_c64_to_f32",
           "line": 476,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "convert_c64_to_f64",
           "line": 483,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "convert_f32_to_c32_raw",
           "line": 494,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "convert_f32_to_c64_raw",
           "line": 503,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "convert_f64_to_c32_raw",
           "line": 512,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "convert_f64_to_c64_raw",
           "line": 521,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "convert_complex_to_complex",
           "line": 530,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "convert_complex_raw",
           "line": 540,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_convert",
+            "reason": "Consolidated into t4a_cuda_convert covering all 42 unequal dtype pairs (cuda/src/convert.cu)."
+          }
         },
         {
           "name": "reverse_kernel",
           "line": 547,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "excluded",
+            "target": "Expressed via t4a_cuda_materialize_strided / _contiguous_to_view / _strided_to_strided (+ _any)",
+            "reason": "No dedicated CUDA entry (docs/design/slice-remaining-families.md \u00a71); axis reversal is a host layout transform (rebased offset + negated strides) executed by the strided movement entries."
+          }
         },
         {
           "name": "concatenate_copy_kernel",
           "line": 570,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_concatenate_copy / _any",
+            "reason": "Ported for all 7 dtypes with runtime axis/offset in cuda/src/movement.cu (ABI revision 10)."
+          }
         }
       ]
     },
@@ -544,77 +1024,152 @@
         {
           "name": "init_float_index_validation_flag",
           "line": 12,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_init_validation",
+            "reason": "Ported in cuda/src/validation.cu."
+          }
         },
         {
           "name": "validate_float_indices_kernel",
           "line": 22,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_validate_float_indices",
+            "reason": "Ported in cuda/src/validation.cu."
+          }
         },
         {
           "name": "extract_invalid_float_index_kernel",
           "line": 47,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_extract_invalid_float_index",
+            "reason": "Ported in cuda/src/validation.cu."
+          }
         },
         {
           "name": "clamp_window_start",
           "line": 63,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "clamp_window_start (cuda/src/window.cu, cuda/src/gather_scatter.cu)",
+            "reason": "Device helper clamping dynamic slice/gather/scatter window starts."
+          }
         },
         {
           "name": "index_component",
           "line": 82,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "index_component (cuda/src/gather_scatter.cu)",
+            "reason": "Device helper reading one start-index component."
+          }
         },
         {
           "name": "flat_to_index_batch_index",
           "line": 108,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "index_batch_axis + inline batch walk (cuda/src/gather_scatter.cu)",
+            "reason": "Translated into gather_body and scatter_destination (+ _any)."
+          }
         },
         {
           "name": "flat_to_update_window_index",
           "line": 139,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "scatter_destination / scatter_destination_any (cuda/src/gather_scatter.cu)",
+            "reason": "Inlined into the runtime-rank scatter destination decoder."
+          }
         },
         {
           "name": "update_window_len",
           "line": 160,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "scatter_destination / scatter_destination_any (cuda/src/gather_scatter.cu)",
+            "reason": "Inlined into the per-axis window-fit check of scatter_destination."
+          }
         },
         {
           "name": "slice_kernel",
           "line": 174,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_slice / _any",
+            "reason": "Ported for all 7 dtypes with runtime starts/steps in cuda/src/window.cu."
+          }
         },
         {
           "name": "dynamic_slice_kernel",
           "line": 193,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_dynamic_slice / _any",
+            "reason": "Ported for all 7 dtypes and F32/F64/I32/I64 starts in cuda/src/window.cu."
+          }
         },
         {
           "name": "pad_kernel",
           "line": 215,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_pad / _any",
+            "reason": "Ported for all 7 dtypes in cuda/src/window.cu."
+          }
         },
         {
           "name": "gather_kernel",
           "line": 263,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_gather / _any",
+            "reason": "Ported for all 7 data dtypes and F32/F64/I32/I64 indices in cuda/src/gather_scatter.cu."
+          }
         },
         {
           "name": "scatter_copy_kernel",
           "line": 343,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_copy_exact",
+            "reason": "Consolidated into t4a_cuda_copy_exact (docs/design/slice-gather-scatter.md \u00a71); caller initializes destination before t4a_cuda_scatter_add."
+          }
         },
         {
           "name": "scatter_float_kernel",
           "line": 350,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_scatter_add / _any (F32/F64)",
+            "reason": "Ported in cuda/src/gather_scatter.cu using device float/double atomics."
+          }
         },
         {
           "name": "scatter_complex_kernel",
           "line": 455,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_scatter_add / _any (C32/C64)",
+            "reason": "Ported in cuda/src/gather_scatter.cu using componentwise real/imag atomics."
+          }
         }
       ]
     },
@@ -625,22 +1180,42 @@
         {
           "name": "extract_diagonal_kernel",
           "line": 5,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_extract_diagonal / _any",
+            "reason": "Ported for all 7 dtypes in cuda/src/diagonal.cu (fixing the baseline rank >= 3 diagonal-axis skip bug)."
+          }
         },
         {
           "name": "embed_diagonal_copy_kernel",
           "line": 33,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_embed_diagonal_copy / _any",
+            "reason": "Ported for all 7 dtypes in cuda/src/diagonal.cu."
+          }
         },
         {
           "name": "tril_kernel",
           "line": 61,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_tril",
+            "reason": "Ported for all 7 dtypes in cuda/src/diagonal.cu (plus ABI rev 11 t4a_cuda_tril_view / _any)."
+          }
         },
         {
           "name": "triu_kernel",
           "line": 75,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_triu",
+            "reason": "Ported for all 7 dtypes in cuda/src/diagonal.cu (plus ABI rev 11 t4a_cuda_triu_view / _any)."
+          }
         }
       ]
     },
@@ -652,170 +1227,335 @@
           "name": "reduce_sum_float",
           "line": 60,
           "kind": "macro_entry",
-          "macro": "reduce_binary_kernel"
+          "macro": "reduce_binary_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_SUM, T4A_CUDA_REDUCE_UNIT, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_sum_complex",
           "line": 61,
           "kind": "macro_entry",
-          "macro": "reduce_binary_kernel"
+          "macro": "reduce_binary_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_SUM, T4A_CUDA_REDUCE_UNIT, C32/C64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_prod_float",
           "line": 62,
           "kind": "macro_entry",
-          "macro": "reduce_binary_kernel"
+          "macro": "reduce_binary_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_PROD, T4A_CUDA_REDUCE_UNIT, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_prod_complex",
           "line": 63,
           "kind": "macro_entry",
-          "macro": "reduce_binary_kernel"
+          "macro": "reduce_binary_kernel",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_PROD, T4A_CUDA_REDUCE_UNIT, C32/C64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_sum_squares_float",
           "line": 65,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_SUM_SQUARES, T4A_CUDA_REDUCE_UNIT, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_sum_int",
           "line": 105,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_SUM, T4A_CUDA_REDUCE_UNIT, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_prod_int",
           "line": 140,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_PROD, T4A_CUDA_REDUCE_UNIT, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_sum_float_plane",
           "line": 175,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_SUM, T4A_CUDA_REDUCE_PLANE, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_sum_float_chunked",
           "line": 223,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce_partials / _any (T4A_CUDA_REDUCE_SUM, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_reduce_partials with explicit caller-supplied partials workspace (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_sum_complex_chunked",
           "line": 282,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce_partials / _any (T4A_CUDA_REDUCE_SUM, C32/C64)",
+            "reason": "Consolidated into t4a_cuda_reduce_partials with explicit caller-supplied partials workspace (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_prod_float_chunked",
           "line": 338,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce_partials / _any (T4A_CUDA_REDUCE_PROD, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_reduce_partials with explicit caller-supplied partials workspace (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_prod_complex_chunked",
           "line": 394,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce_partials / _any (T4A_CUDA_REDUCE_PROD, C32/C64)",
+            "reason": "Consolidated into t4a_cuda_reduce_partials with explicit caller-supplied partials workspace (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_sum_squares_float_chunked",
           "line": 450,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce_partials / _any (T4A_CUDA_REDUCE_SUM_SQUARES, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_reduce_partials with explicit caller-supplied partials workspace (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_sum_int_chunked",
           "line": 511,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce_partials / _any (T4A_CUDA_REDUCE_SUM, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_reduce_partials with explicit caller-supplied partials workspace (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_prod_int_chunked",
           "line": 567,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce_partials / _any (T4A_CUDA_REDUCE_PROD, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_reduce_partials with explicit caller-supplied partials workspace (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_max_float_chunked",
           "line": 623,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce_partials / _any (T4A_CUDA_REDUCE_MAX, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_reduce_partials with explicit caller-supplied partials workspace (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_min_float_chunked",
           "line": 685,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce_partials / _any (T4A_CUDA_REDUCE_MIN, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_reduce_partials with explicit caller-supplied partials workspace (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_max_int_chunked",
           "line": 747,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce_partials / _any (T4A_CUDA_REDUCE_MAX, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_reduce_partials with explicit caller-supplied partials workspace (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_min_int_chunked",
           "line": 804,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce_partials / _any (T4A_CUDA_REDUCE_MIN, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_reduce_partials with explicit caller-supplied partials workspace (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_sum_complex_plane",
           "line": 861,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_SUM, T4A_CUDA_REDUCE_PLANE, C32/C64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_prod_float_plane",
           "line": 903,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_PROD, T4A_CUDA_REDUCE_PLANE, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_prod_complex_plane",
           "line": 945,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_PROD, T4A_CUDA_REDUCE_PLANE, C32/C64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_sum_squares_float_plane",
           "line": 987,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_SUM_SQUARES, T4A_CUDA_REDUCE_PLANE, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_sum_int_plane",
           "line": 1032,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_SUM, T4A_CUDA_REDUCE_PLANE, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_prod_int_plane",
           "line": 1074,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_PROD, T4A_CUDA_REDUCE_PLANE, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_max_float",
           "line": 1116,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_MAX, T4A_CUDA_REDUCE_UNIT, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_max_int",
           "line": 1151,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_MAX, T4A_CUDA_REDUCE_UNIT, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_max_float_plane",
           "line": 1187,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_MAX, T4A_CUDA_REDUCE_PLANE, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_max_int_plane",
           "line": 1235,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_MAX, T4A_CUDA_REDUCE_PLANE, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_min_float",
           "line": 1278,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_MIN, T4A_CUDA_REDUCE_UNIT, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_min_int",
           "line": 1313,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_MIN, T4A_CUDA_REDUCE_UNIT, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_min_float_plane",
           "line": 1349,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_MIN, T4A_CUDA_REDUCE_PLANE, F32/F64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         },
         {
           "name": "reduce_min_int_plane",
           "line": 1397,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reduce / _any (T4A_CUDA_REDUCE_MIN, T4A_CUDA_REDUCE_PLANE, I32/I64)",
+            "reason": "Consolidated into t4a_cuda_reduce (cuda/src/reduce.cu)."
+          }
         }
       ]
     },
@@ -826,77 +1566,152 @@
         {
           "name": "wrapping_add",
           "line": 7,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_add<int> / <long long> (cuda/include/t4a/abi.cuh)",
+            "reason": "Two's-complement wrapping integer addition via unsigned arithmetic."
+          }
         },
         {
           "name": "wrapping_sub",
           "line": 12,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_sub<int> / <long long> (cuda/include/t4a/abi.cuh)",
+            "reason": "Two's-complement wrapping integer subtraction via unsigned arithmetic."
+          }
         },
         {
           "name": "wrapping_mul",
           "line": 17,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_mul<int> / <long long> (cuda/include/t4a/abi.cuh)",
+            "reason": "Two's-complement wrapping integer multiplication via unsigned arithmetic."
+          }
         },
         {
           "name": "wrapping_neg",
           "line": 22,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_neg<int> / <long long> (cuda/include/t4a/abi.cuh)",
+            "reason": "Two's-complement wrapping integer negation via unsigned arithmetic."
+          }
         },
         {
           "name": "wrapping_plane_sum",
           "line": 27,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_plane_fold + SumFold (cuda/src/reduce.cu, t4a_cuda_shfl_xor)",
+            "reason": "Warp/plane XOR fold using wrapping t4a_cuda_add."
+          }
         },
         {
           "name": "wrapping_plane_prod",
           "line": 32,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_plane_fold + ProdFold (cuda/src/reduce.cu, t4a_cuda_shfl_xor)",
+            "reason": "Warp/plane XOR fold using wrapping t4a_cuda_mul."
+          }
         },
         {
           "name": "nan_propagating_max",
           "line": 40,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_nan_max (cuda/include/t4a/abi.cuh)",
+            "reason": "Branchless NaN-propagating float/double maximum."
+          }
         },
         {
           "name": "nan_propagating_min",
           "line": 52,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_nan_min (cuda/include/t4a/abi.cuh)",
+            "reason": "Branchless NaN-propagating float/double minimum."
+          }
         },
         {
           "name": "plane_contains_nan",
           "line": 64,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "MaxFold / MinFold in t4a_cuda_plane_fold (cuda/src/reduce.cu)",
+            "reason": "Folded into t4a_cuda_nan_max / t4a_cuda_nan_min at every XOR shuffle step; no separate ballot pass needed."
+          }
         },
         {
           "name": "plane_propagate_nan",
           "line": 73,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "MaxFold / MinFold in t4a_cuda_plane_fold (cuda/src/reduce.cu)",
+            "reason": "Folded into t4a_cuda_nan_max / t4a_cuda_nan_min across the plane fold."
+          }
         },
         {
           "name": "zero_value",
           "line": 83,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_zero<T> (cuda/include/t4a/abi.cuh)",
+            "reason": "Typed zero helper shared across all translation units."
+          }
         },
         {
           "name": "flat_to_tensor_index",
           "line": 88,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_decode / t4a_cuda_decode_any (cuda/include/t4a/abi.cuh)",
+            "reason": "Flat-to-strided signed offset decoder."
+          }
         },
         {
           "name": "multi_to_tensor_index",
           "line": 102,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "Inline stride-dot-coordinate loops (cuda/src/{diagonal,window,gather_scatter,linalg_aux}.cu)",
+            "reason": "Replaced per-axis coordinate arrays with direct indexed constant-bank loads to avoid stack-frame spills."
+          }
         },
         {
           "name": "axis_in_sequence",
           "line": 116,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "Inline linear scan over plan.*_dims (cuda/src/gather_scatter.cu)",
+            "reason": "Replaced with direct loop checks in gather_body / scatter_destination."
+          }
         },
         {
           "name": "axis_position_in_sequence",
           "line": 129,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "Inline linear scan returning window_pos (cuda/src/gather_scatter.cu)",
+            "reason": "Replaced with direct loop lookups in gather_body / scatter_destination."
+          }
         }
       ]
     },
@@ -907,137 +1722,272 @@
         {
           "name": "zero_value",
           "line": 8,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_zero<T> (cuda/include/t4a/abi.cuh)",
+            "reason": "Consolidated into the shared ABI header helper."
+          }
         },
         {
           "name": "one_value",
           "line": 13,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_one<T> (cuda/include/t4a/abi.cuh)",
+            "reason": "Consolidated into the shared ABI header helper."
+          }
         },
         {
           "name": "batch_linear_index",
           "line": 18,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "batch_linear_index (cuda/src/linalg_aux.cu)",
+            "reason": "Ported in cuda/src/linalg_aux.cu."
+          }
         },
         {
           "name": "matching_work_offset",
           "line": 36,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "batch_axis_offset (cuda/src/linalg_aux.cu)",
+            "reason": "Ported in cuda/src/linalg_aux.cu (honouring operand layout offsets)."
+          }
         },
         {
           "name": "matrix_adjoint_offset",
           "line": 54,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "matrix_adjoint_body / matrix_adjoint_body_any (cuda/src/linalg_aux.cu)",
+            "reason": "Inlined swapped-axis decode in cuda/src/linalg_aux.cu."
+          }
         },
         {
           "name": "fill_one_kernel",
           "line": 72,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_fill_one / _any",
+            "reason": "Ported for all 7 dtypes with layout support in cuda/src/linalg_aux.cu."
+          }
         },
         {
           "name": "matrix_adjoint_real",
           "line": 80,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_matrix_adjoint / _any (F32/F64/I32/I64)",
+            "reason": "Consolidated into t4a_cuda_matrix_adjoint (cuda/src/linalg_aux.cu)."
+          }
         },
         {
           "name": "matrix_adjoint_complex",
           "line": 92,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_matrix_adjoint / _any (C32/C64)",
+            "reason": "Consolidated into t4a_cuda_matrix_adjoint (cuda/src/linalg_aux.cu)."
+          }
         },
         {
           "name": "complex32_magnitude",
           "line": 104,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "excluded",
+            "target": "Covered by t4a_cuda_unary (T4A_CUDA_UNARY_ABS, F32 <- C32)",
+            "reason": "Not ported as a separate linalg entry (cuda/src/linalg_aux.cu L18-20): no caller in the pinned baseline and superseded by t4a_cuda_unary ABS."
+          }
         },
         {
           "name": "complex64_magnitude",
           "line": 111,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "excluded",
+            "target": "Covered by t4a_cuda_unary (T4A_CUDA_UNARY_ABS, F64 <- C64)",
+            "reason": "Not ported as a separate linalg entry (cuda/src/linalg_aux.cu L18-20): no caller in the pinned baseline and superseded by t4a_cuda_unary ABS."
+          }
         },
         {
           "name": "householder_explicit_v",
           "line": 118,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_householder_explicit_v / _any",
+            "reason": "Ported in cuda/src/linalg_aux.cu."
+          }
         },
         {
           "name": "householder_q_columns_identity",
           "line": 134,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_identity_shifted / _any",
+            "reason": "Consolidated with initialize_q into t4a_cuda_identity_shifted (cuda/src/linalg_aux.cu)."
+          }
         },
         {
           "name": "positive_phase_real",
           "line": 151,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "positive_phase(float) / positive_phase(double) (cuda/src/linalg_aux.cu)",
+            "reason": "Ported in cuda/src/linalg_aux.cu."
+          }
         },
         {
           "name": "positive_phase_c32",
           "line": 164,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "positive_phase(t4a_cuda_c32) (cuda/src/linalg_aux.cu)",
+            "reason": "Ported in cuda/src/linalg_aux.cu."
+          }
         },
         {
           "name": "positive_phase_c64",
           "line": 174,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "positive_phase(t4a_cuda_c64) (cuda/src/linalg_aux.cu)",
+            "reason": "Ported in cuda/src/linalg_aux.cu."
+          }
         },
         {
           "name": "qr_diagonal_offset",
           "line": 184,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "qr_phase_body / qr_phase_body_any (cuda/src/linalg_aux.cu)",
+            "reason": "Inlined diagonal offset computation honouring layout offsets."
+          }
         },
         {
           "name": "qr_phase_offset",
           "line": 200,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "qr_phase_body / qr_apply_phase_body (+ _any, cuda/src/linalg_aux.cu)",
+            "reason": "Inlined phase offset computation honouring layout offsets."
+          }
         },
         {
           "name": "qr_phase_real",
           "line": 216,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_qr_phase / _any (F32/F64)",
+            "reason": "Consolidated into t4a_cuda_qr_phase (cuda/src/linalg_aux.cu)."
+          }
         },
         {
           "name": "qr_phase_c32",
           "line": 232,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_qr_phase / _any (C32)",
+            "reason": "Consolidated into t4a_cuda_qr_phase (cuda/src/linalg_aux.cu)."
+          }
         },
         {
           "name": "qr_phase_c64",
           "line": 242,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_qr_phase / _any (C64)",
+            "reason": "Consolidated into t4a_cuda_qr_phase (cuda/src/linalg_aux.cu)."
+          }
         },
         {
           "name": "qr_apply_phase_real",
           "line": 252,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_qr_apply_phase / _any (F32/F64)",
+            "reason": "Consolidated into t4a_cuda_qr_apply_phase (cuda/src/linalg_aux.cu)."
+          }
         },
         {
           "name": "qr_apply_phase_complex",
           "line": 275,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_qr_apply_phase / _any (C32/C64)",
+            "reason": "Consolidated into t4a_cuda_qr_apply_phase (cuda/src/linalg_aux.cu)."
+          }
         },
         {
           "name": "upper_trapezoidal_violation",
           "line": 297,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_upper_trapezoidal_violation / _any",
+            "reason": "Ported in cuda/src/linalg_aux.cu."
+          }
         },
         {
           "name": "householder_from_factors_assemble",
           "line": 314,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_householder_assemble / _any",
+            "reason": "Ported in cuda/src/linalg_aux.cu."
+          }
         },
         {
           "name": "lu_extract_outputs",
           "line": 344,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_lu_extract_outputs / _any",
+            "reason": "Ported in cuda/src/linalg_aux.cu."
+          }
         },
         {
           "name": "lu_parity",
           "line": 419,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_lu_parity",
+            "reason": "Ported in cuda/src/linalg_aux.cu."
+          }
         },
         {
           "name": "lu_apply_pivots",
           "line": 441,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_lu_apply_pivots / _any",
+            "reason": "Ported in cuda/src/linalg_aux.cu."
+          }
         }
       ]
     },
@@ -1048,110 +1998,253 @@
         {
           "name": "rrqr_zero",
           "line": 14,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_zero<T> (cuda/include/t4a/abi.cuh)",
+            "reason": "Consolidated into the shared ABI header helper."
+          }
         },
         {
           "name": "rrqr_one",
           "line": 19,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_one<T> (cuda/include/t4a/abi.cuh)",
+            "reason": "Consolidated into the shared ABI header helper."
+          }
         },
         {
           "name": "initialize_permutation",
           "line": 24,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_initialize_permutation",
+            "reason": "Ported in cuda/src/rrqr.cu."
+          }
         },
         {
           "name": "column_norms_real",
           "line": 32,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_column_norms / _any (F32/F64)",
+            "reason": "Consolidated into t4a_cuda_column_norms (cuda/src/rrqr.cu)."
+          }
         },
         {
           "name": "column_norms_c32",
           "line": 79,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_column_norms / _any (C32)",
+            "reason": "Consolidated into t4a_cuda_column_norms (cuda/src/rrqr.cu)."
+          }
         },
         {
           "name": "column_norms_c64",
           "line": 128,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_column_norms / _any (C64)",
+            "reason": "Consolidated into t4a_cuda_column_norms (cuda/src/rrqr.cu)."
+          }
         },
         {
           "name": "select_pivot",
           "line": 177,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_select_pivot / _any",
+            "reason": "Ported in cuda/src/rrqr.cu preserving deterministic lowest-original-index tie breaking."
+          }
         },
         {
           "name": "swap_columns",
           "line": 232,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_swap_columns / _any",
+            "reason": "Ported in cuda/src/rrqr.cu."
+          }
         },
         {
           "name": "reflector_real",
           "line": 265,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reflector / _any (F32/F64)",
+            "reason": "Consolidated into t4a_cuda_reflector (cuda/src/rrqr.cu)."
+          }
         },
         {
           "name": "c32_from_real",
           "line": 325,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "reflector_complex_body<t4a_cuda_c32, float> (cuda/src/rrqr.cu)",
+            "reason": "Inlined real-to-complex struct initialization {re, 0.0f}."
+          }
         },
         {
           "name": "c64_from_real",
           "line": 330,
-          "kind": "helper"
+          "kind": "helper",
+          "cuda_port": {
+            "status": "ported",
+            "target": "reflector_complex_body<t4a_cuda_c64, double> (cuda/src/rrqr.cu)",
+            "reason": "Inlined real-to-complex struct initialization {re, 0.0}."
+          }
         },
         {
           "name": "reflector_c32",
           "line": 335,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reflector / _any (C32)",
+            "reason": "Consolidated into t4a_cuda_reflector (cuda/src/rrqr.cu)."
+          }
         },
         {
           "name": "reflector_c64",
           "line": 394,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_reflector / _any (C64)",
+            "reason": "Consolidated into t4a_cuda_reflector (cuda/src/rrqr.cu)."
+          }
         },
         {
           "name": "apply_reflector_real",
           "line": 453,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_apply_reflector / _any (F32/F64)",
+            "reason": "Consolidated into t4a_cuda_apply_reflector (cuda/src/rrqr.cu)."
+          }
         },
         {
           "name": "apply_reflector_c32",
           "line": 499,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_apply_reflector / _any (C32)",
+            "reason": "Consolidated into t4a_cuda_apply_reflector (cuda/src/rrqr.cu)."
+          }
         },
         {
           "name": "apply_reflector_c64",
           "line": 547,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_apply_reflector / _any (C64)",
+            "reason": "Consolidated into t4a_cuda_apply_reflector (cuda/src/rrqr.cu)."
+          }
         },
         {
           "name": "initialize_q",
           "line": 595,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_identity_shifted / _any (start = 0)",
+            "reason": "Consolidated with householder_q_columns_identity in cuda/src/linalg_aux.cu."
+          }
         },
         {
           "name": "extract_r",
           "line": 609,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_extract_r / _any",
+            "reason": "Ported in cuda/src/rrqr.cu."
+          }
         },
         {
           "name": "prefix_rank_real",
           "line": 630,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_prefix_rank / _any (F32/F64)",
+            "reason": "Consolidated into t4a_cuda_prefix_rank (cuda/src/rrqr.cu)."
+          }
         },
         {
           "name": "prefix_rank_c32",
           "line": 676,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_prefix_rank / _any (C32)",
+            "reason": "Consolidated into t4a_cuda_prefix_rank (cuda/src/rrqr.cu)."
+          }
         },
         {
           "name": "prefix_rank_c64",
           "line": 720,
-          "kind": "entry"
+          "kind": "entry",
+          "cuda_port": {
+            "status": "ported",
+            "target": "t4a_cuda_prefix_rank / _any (C64)",
+            "reason": "Consolidated into t4a_cuda_prefix_rank (cuda/src/rrqr.cu)."
+          }
         }
       ]
     }
   ],
-  "cuda_performance_contract": "docs/design/cubecl-performance-parity.md"
+  "cuda_performance_contract": "docs/design/cubecl-performance-parity.md",
+  "supporting_and_excluded_paths": [
+    {
+      "path": "crates/tenferro-gpu/src/kernels/reduce",
+      "status": "ported",
+      "target": "src/lib.rs (plan_reduction, split_policy) and cuda/src/reduce.cu",
+      "reason": "Algorithm/strategy/workspace planning preserved without CubeCL client/launch plumbing."
+    },
+    {
+      "path": "crates/tenferro-gpu/src/native_permutation.rs",
+      "status": "excluded",
+      "target": "Caller-side layout/permutation planning (t4a_cuda_tiled_transpose / t4a_cuda_materialize_strided)",
+      "reason": "Host layout/planning reference in tenferro-gpu, not a CUDA kernel source."
+    },
+    {
+      "path": "crates/tenferro-gpu/src/cubecl/fusion",
+      "status": "ported",
+      "target": "src/fusion.rs (emit_fusion, plan_fused, artifact_key -> t4a_fused_elementwise)",
+      "reason": "Replaced dynamic CubeCL IR generation with a runtime-independent CUDA source emitter; fusion selection and graph adaptation stay in tenferro, and compilation/caching stay with the caller."
+    },
+    {
+      "path": "crates/tenferro-gpu/src/webgpu/kernels.rs",
+      "status": "excluded",
+      "target": "None (WebGPU/CubeK only)",
+      "reason": "WebGPU/CubeK GEMM packing route (pack_lhs_dot_general, pack_rhs_dot_general); not part of CUDA parity."
+    },
+    {
+      "path": "crates/tenferro-fft/src/cuda",
+      "status": "excluded",
+      "target": "Vendor cuFFT integration outside t4a-cuda-kernels",
+      "reason": "Uses vendor cuFFT plans directly; no static CubeCL FFT kernels exist in the pinned source tree."
+    },
+    {
+      "path": "samples/cubecl-kernel/src/kernel.rs",
+      "status": "excluded",
+      "target": "examples/standalone_consumer.rs (external CUDA consumer example)",
+      "reason": "Consumer sample in tenferro-rs, not a production parity kernel."
+    }
+  ]
 }

@@ -1,126 +1,122 @@
 # t4a-cuda-kernels
 
-Runtime-independent CUDA kernels for tensor4all and external CUDA consumers.
+Runtime-independent CUDA (and Metal MSL) kernels for tensor4all and external GPU consumers.
 
-**This repository does not depend on t4a-cuda-runtime, tenferro Tensor/Engine/AD types, CubeCL or CubeK.** Callers provide their own CUDA stream, device buffers, module loading, workspace and completion management.
+**This repository does not depend on `t4a-cuda-runtime`, tenferro Tensor/Engine/AD types, CubeCL or CubeK.** Callers provide their own context, stream, device buffers, module compilation/loading, workspace, status buffers, and completion management.
 
 ## Status
 
-Eight slices implemented and GPU-validated: C ABI revision 8, checked host
-planning, the movement and elementary-arithmetic families, the diagonal,
-windowing and validation-status families, single-axis reductions, XLA-style
-gather with additive scatter, the dtype conversions, the remaining elementwise,
-comparison and strided-combination families, the linalg auxiliary kernels, and the
-rank-revealing QR primitives. The custom-kernel inventory of the migration design
-is fully ported, and the fused-expression emitter (`fusion` module) replaces the
-baseline's run-time CubeCL IR generation with a source emitter plus an artifact key;
-compiling and loading remain the caller's service, as the design requires.
+- **CUDA ABI revision 18** (`cuda/src/*.cu`, `cuda/include/t4a/abi.cuh`): **78** fast-path entries (`Entry::ALL`, fixed-array rank cap `T4A_CUDA_MAX_RANK = 25`) plus **40** dynamic-rank general-path twins (`GeneralEntry::ALL`, `*_any` with device-resident geometry, unbounded rank) = **118 exported CUDA kernel symbols** across 13 translation units.
+- **Fused element-wise source emitter** (`t4a_cuda_kernels::fusion`): emits self-contained CUDA C++ (`t4a_fused_elementwise`) with canonical `ArtifactKey` material and runtime `len`; compilation and module caching remain with the caller.
+- **Counter-based RNG header** (`cuda/include/t4a/cbrng.cuh`, revision 2): Philox4x32-10 and Threefry2x32-20 block functions and operation templates (`--fmad=false`, zero `#include`s).
+- **Metal MSL ABI revision 2** (`metal/src/*.msl`, `metal/include/t4a/abi.msl`, `t4a_cuda_kernels::metal`): **24** MSL entries in `F32` and `C32` across 5 modules (`T4A_METAL_MAX_RANK = 8`), with explicit refusal for everything else.
+- **Inventory coverage**: all **213** symbols in the pinned CubeCL baseline (`tenferro-rs@14bc1ab933e3c7a9c966e08355670331ab9d993c`) are mapped in [the symbol inventory and coverage table](docs/kernel-inventory.md) and [its JSON counterpart](docs/kernel-inventory.json) (**208 ported**, **5 deliberately excluded** with reasons), verified by `tests/planning.rs`.
 
-Beside the CUDA set, `metal/` carries a Metal (MSL) source set and
-`t4a_cuda_kernels::metal` plans it: ABI revision 2, 24 entries in f32 and Complex32 —
-the flat elementwise family (`fill_zero`, `copy_exact`, `add`, `sub`, `mul`, `div`,
-`unary`), the op-tag elementwise family (`binary`, `compare`, `select`, `clamp`),
-movement (`fill_zero_view`, `materialize_strided`, `contiguous_to_view`,
-`strided_to_strided`, `broadcast_in_dim`), diagonals and triangles, `convert`, and
-`reduce` — with an explicit refusal for everything else. Metal is a second ABI, not a
-revision of the CUDA one; see [the Metal section of the ABI
-document](docs/abi/c-kernel-abi.md#metal-the-t4a_metal_-entries) and [the slice
-design](docs/design/slice-metal-structural.md).
+## Supported operations
 
-| Entry | Ported from | Dtypes |
+### CUDA kernels (`t4a_cuda_*`, ABI revision 18)
+
+Rows marked with `_any` also export a dynamic-rank general-path twin (`<symbol>_any`) taking `t4a_cuda_layout_any` / `t4a_cuda_axis_values_any` / `t4a_cuda_{gather,scatter}_plan_any` for ranks above `T4A_CUDA_MAX_RANK = 25`.
+
+| Family (module) | Exported entries | `_any` twin | Dtypes |
+| --- | --- | --- | --- |
+| Movement (`movement.cu`) | `t4a_cuda_fill_zero`, `t4a_cuda_copy_exact`, `t4a_cuda_tiled_transpose` | no | all (`F32`, `F64`, `I32`, `I64`, `Bool`, `C32`, `C64`) |
+| Movement views & layout (`movement.cu`) | `t4a_cuda_fill_zero_view`, `t4a_cuda_materialize_strided`, `t4a_cuda_contiguous_to_view`, `t4a_cuda_strided_to_strided`, `t4a_cuda_broadcast_in_dim`, `t4a_cuda_concatenate_copy` | yes | all |
+| Elementary arithmetic (`arithmetic.cu`) | `t4a_cuda_add`, `t4a_cuda_sub`, `t4a_cuda_mul` | no | `F32`, `F64`, `I32`, `I64`, `C32`, `C64` (integers wrap; `mul` unfused) |
+| Elementary division (`arithmetic.cu`) | `t4a_cuda_div` | no | `F32`, `F64` |
+| Unary elementwise (`elementwise.cu`) | `t4a_cuda_unary` (`Neg`, `Exp`, `Log`, `Sin`, `Cos`, `Tanh`, `Sqrt`, `Rsqrt`, `Expm1`, `Log1p`, `Erf`, `Abs`, `Sign`, `Conj`) | no | op-dependent within `F32`/`F64`/`I32`/`I64`/`C32`/`C64` (`Abs` also `C32->F32`, `C64->F64`) |
+| Binary elementwise (`elementwise.cu`) | `t4a_cuda_binary` (`Max`, `Min`, `Pow`, `Rem`, scalar `Add`/`Sub`/`Mul`/`Div`, `DivComplex`, checked integer `Div`/`Rem`/`Pow`, mixed real/complex `Add`/`Sub`/`Mul`/`Div`) | no | op- and side-dependent within `F32`/`F64`/`I32`/`I64`/`C32`/`C64` |
+| Comparison, select & clamp (`elementwise.cu`) | `t4a_cuda_compare` (`Eq`/`Lt`/`Le`/`Gt`/`Ge` -> `Bool`), `t4a_cuda_select`, `t4a_cuda_clamp` | no | `compare`/`select`: `F32`, `F64`, `I32`, `I64`; `clamp`: `F32`, `F64` |
+| Strided combination (`elementwise.cu`) | `t4a_cuda_combined_strided` (`Mul`, `Axpby`) | yes | `Mul`: `F32`/`F64`/`I32`/`I64`/`C32`/`C64`; `Axpby`: `F32`/`F64`/`C32`/`C64` |
+| Strided elementwise (`elementwise.cu`, rev 15) | `t4a_cuda_strided_unary`, `t4a_cuda_strided_binary`, `t4a_cuda_strided_compare`, `t4a_cuda_strided_select` | yes | mirrors flat `unary`/`binary`/`compare`/`select` (bit-identical on compact copies) |
+| Tiled elementwise (`elementwise.cu`, rev 16) | `t4a_cuda_tiled_unary`, `t4a_cuda_tiled_binary` | no | 32×32 shared-memory coalesced twin of strided unary/binary |
+| Diagonal & triangles (`diagonal.cu`) | `t4a_cuda_tril`, `t4a_cuda_triu` | no | all |
+| Diagonal & triangle views (`diagonal.cu`) | `t4a_cuda_extract_diagonal`, `t4a_cuda_embed_diagonal_copy`, `t4a_cuda_tril_view`, `t4a_cuda_triu_view` | yes | all |
+| Windowing (`window.cu`) | `t4a_cuda_slice`, `t4a_cuda_dynamic_slice`, `t4a_cuda_dynamic_update_slice`, `t4a_cuda_pad` | yes | all data dtypes (`dynamic_slice` / `dynamic_update_slice` starts: `F32`/`F64`/`I32`/`I64`) |
+| Validation status (`validation.cu`) | `t4a_cuda_init_validation`, `t4a_cuda_validate_float_indices`, `t4a_cuda_extract_invalid_float_index`, `t4a_cuda_validate_real_cast`, `t4a_cuda_extract_invalid_real_cast` | no | `F32`, `F64` |
+| Single-axis reductions (`reduce.cu`) | `t4a_cuda_reduce` (unit / plane / combine), `t4a_cuda_reduce_partials` (split pass 1) | yes | `Sum`/`Prod`: `F32`/`F64`/`I32`/`I64`/`C32`/`C64`; `SumSquares`: `F32`/`F64`; `Max`/`Min`: `F32`/`F64`/`I32`/`I64` |
+| Gather & additive scatter (`gather_scatter.cu`) | `t4a_cuda_gather`, `t4a_cuda_scatter_add` | yes | `gather`: all data dtypes + `F32`/`F64`/`I32`/`I64` indices; `scatter_add`: `F32`/`F64`/`C32`/`C64` |
+| Dtype conversion (`convert.cu`) | `t4a_cuda_convert` | no | all 42 unequal pairs of the 7 dtypes |
+| Linalg auxiliaries (`linalg_aux.cu`) | `t4a_cuda_fill_one`, `t4a_cuda_matrix_adjoint`, `t4a_cuda_householder_explicit_v`, `t4a_cuda_identity_shifted`, `t4a_cuda_qr_phase`, `t4a_cuda_qr_apply_phase`, `t4a_cuda_upper_trapezoidal_violation`, `t4a_cuda_householder_assemble`, `t4a_cuda_lu_extract_outputs`, `t4a_cuda_lu_apply_pivots` | yes | `fill_one`/`upper_trapezoidal_violation`: all; `qr_*`/`lu_extract_outputs`: `F32`/`F64`/`C32`/`C64`; others: `F32`/`F64`/`I32`/`I64`/`C32`/`C64` |
+| Linalg parity (`linalg_aux.cu`) | `t4a_cuda_lu_parity` | no | `F32`, `F64`, `C32`, `C64` |
+| RRQR primitives (`rrqr.cu`) | `t4a_cuda_initialize_permutation` (no `_any`), `t4a_cuda_column_norms`, `t4a_cuda_select_pivot`, `t4a_cuda_swap_columns`, `t4a_cuda_reflector`, `t4a_cuda_apply_reflector`, `t4a_cuda_extract_r`, `t4a_cuda_prefix_rank` | yes (except `initialize_permutation`) | `select_pivot`: `F32`/`F64`; `swap_columns`: `F32`/`F64`/`I32`/`I64`/`C32`/`C64`; `column_norms`/`reflector`/`apply_reflector`/`extract_r`/`prefix_rank`: `F32`/`F64`/`C32`/`C64`; `initialize_permutation`: `int64_t` |
+| Softmax row family (`softmax.cu`, rev 18) | `t4a_cuda_softmax_forward`, `t4a_cuda_softmax_forward_partials`, `t4a_cuda_softmax_forward_combine`, `t4a_cuda_softmax_vjp`, `t4a_cuda_softmax_vjp_partials`, `t4a_cuda_softmax_vjp_combine` | no | `F32`, `F64` (softmax, log-softmax, optional broadcast byte mask) |
+| Normalization row family (`norm.cu`, rev 18) | `t4a_cuda_norm_forward`, `t4a_cuda_norm_forward_partials`, `t4a_cuda_norm_forward_combine`, `t4a_cuda_norm_vjp_input`, `t4a_cuda_norm_vjp_input_partials`, `t4a_cuda_norm_vjp_input_combine`, `t4a_cuda_norm_vjp_params_partials`, `t4a_cuda_norm_vjp_params_combine` | no | `F32`, `F64` (layer norm & RMS norm, forward + input/parameter VJPs) |
+
+### Fused element-wise emitter (`t4a_cuda_kernels::fusion`)
+
+`emit_fusion` generates a self-contained CUDA C++ kernel `t4a_fused_elementwise` embedding `cuda/include/t4a/abi.cuh` with runtime `len` and caller-owned pointers only, plus canonical `ArtifactKey` material (`artifact_key`).
+
+- **Real dtypes (`F32`, `F64`)**: `Add`, `Mul`, `Div`, `Neg`, `Abs`, `Max`, `Min`, `Clamp`, `Exp`, `Log`, `Sin`, `Cos`, `Tanh`, `Sqrt`, `Rsqrt`, `Pow`, `Expm1`, `Log1p`, `Erf`, comparisons (`Lt`, `Le`, `Gt`, `Ge`, `Eq`, `Ne`), `Select`, and `Const` literals.
+- **Complex dtypes (`C32`, `C64`)**: `Add`, `Mul`, `Div` (scaled Baudin–Smith), `Neg`, `Conj`, and real `Const` literals.
+
+### Counter-based RNG header (`cuda/include/t4a/cbrng.cuh`)
+
+Header-only CUDA C++ templates (`source::CBRNG_HEADER`, revision 2) implementing `Philox4x32-10` and `Threefry2x32-20` block functions and sampling transforms, compiled by consumers with `--fmad=false`.
+
+### Metal MSL kernels (`t4a_metal_*`, ABI revision 2)
+
+Beside the CUDA set, `metal/` ships 24 MSL entries planned by `t4a_cuda_kernels::metal` for `F32` and `C32` only (`T4A_METAL_MAX_RANK = 8`). Metal is a separate ABI; see [the Metal section of the ABI document](docs/abi/c-kernel-abi.md#metal-the-t4a_metal_-entries) and [the slice design](docs/design/slice-metal-structural.md).
+
+| Module (`metal/src/`) | Exported entries | Dtypes |
 | --- | --- | --- |
-| `t4a_cuda_fill_zero`, `_fill_zero_view` | `fill_zero_kernel`, `fill_zero_view_kernel` | all |
-| `t4a_cuda_copy_exact` | `copy_bool_kernel` generalised | all |
-| `t4a_cuda_materialize_strided`, `_contiguous_to_view`, `_strided_to_strided` | `materialize_strided_kernel`, `contiguous_to_view_kernel`, `strided_to_strided_kernel` | all |
-| `t4a_cuda_tiled_transpose` | `tiled_transpose_kernel` | all |
-| `t4a_cuda_add`, `_sub`, `_mul`, `_div` | `add_*`, `sub_*`, `mul_*`, `div_float` | F32/F64/I32/I64/C32/C64; div F32/F64 |
-| `t4a_cuda_extract_diagonal`, `_embed_diagonal_copy` | `extract_diagonal_kernel`, `embed_diagonal_copy_kernel` | all |
-| `t4a_cuda_tril`, `_triu` | `tril_kernel`, `triu_kernel` | all |
-| `t4a_cuda_slice`, `_dynamic_slice`, `_pad` | `slice_kernel`, `dynamic_slice_kernel`, `pad_kernel` | all |
-| `t4a_cuda_init_validation`, `_validate_float_indices`, `_extract_invalid_float_index`, `_validate_real_cast`, `_extract_invalid_real_cast` | `init_float_index_validation_flag`, `validate_float_indices_kernel`, `extract_invalid_float_index_kernel`, `validate_real_cast`, `extract_invalid_real_cast` | F32/F64 |
-| `t4a_cuda_reduce`, `_reduce_partials` | `reduce_{sum,prod,sum_squares,max,min}*`, `_plane`, `_chunked` | sum/prod: F32/F64/I32/I64/C32/C64; sum-of-squares F32/F64; max/min F32/F64/I32/I64 |
-| `t4a_cuda_gather`, `_scatter_add` | `gather_kernel`, `scatter_{float,complex}_kernel` | all data dtypes with F32/F64/I32/I64 indices; scatter F32/F64/C32/C64 |
-| `t4a_cuda_convert` | the `convert_*` family in `structural.rs` | every unequal pair of the seven dtypes |
-| `t4a_cuda_unary` | `neg_*`, `exp_float` .. `erf_float`, `abs_*`, `sign_*`, `conj_complex` | F32/F64/I32/I64/C32/C64, op-dependent |
-| `t4a_cuda_binary` | extrema, `pow*`, `rem*`, scalar and mixed real/complex forms, `div_complex_parts`, `scale_in_place_*` | F32/F64/I32/I64/C32/C64, op-dependent |
-| `t4a_cuda_compare`, `_select`, `_clamp` | `compare_*`, `select_bool_*`, `clamp_float` | F32/F64/I32/I64 (clamp F32/F64) |
-| `t4a_cuda_combined_strided` | `broadcast_multiply_*`, `axpby_strided_source_*` | F32/F64/I32/I64/C32/C64 (axpby F32/F64/C32/C64) |
-| `t4a_cuda_fill_one`, `_matrix_adjoint`, `_householder_explicit_v`, `_identity_shifted` | `fill_one_kernel`, `matrix_adjoint_*`, `householder_explicit_v`, `householder_q_columns_identity`, `initialize_q` | all / six |
-| `t4a_cuda_qr_phase`, `_qr_apply_phase`, `_upper_trapezoidal_violation`, `_householder_assemble` | the QR phase/apply and assembly helpers in `tenferro-linalg/src/gpu/kernels.rs` | F32/F64/C32/C64 (violation and assembly wider) |
-| `t4a_cuda_lu_extract_outputs`, `_lu_parity`, `_lu_apply_pivots` | the LU output extraction helpers | F32/F64/C32/C64 (apply wider) |
-| `t4a_cuda_initialize_permutation`, `_column_norms`, `_select_pivot`, `_swap_columns` | the RRQR permutation, column-norm and pivot-selection primitives | payload-dependent |
-| `t4a_cuda_reflector`, `_apply_reflector`, `_extract_r`, `_prefix_rank` | the RRQR Householder and rank primitives | F32/F64/C32/C64 |
+| `elementwise.msl` | `t4a_metal_fill_zero`, `t4a_metal_copy_exact`, `t4a_metal_add`, `t4a_metal_sub`, `t4a_metal_mul`, `t4a_metal_div`, `t4a_metal_unary` (11 ops: no `Expm1`/`Log1p`/`Erf`), `t4a_metal_binary` (`Max`/`Min`/`Pow`/`Rem`/scalar `Mul`/scalar `Div` on `F32`; scalar `Mul`/`DivComplex` on `C32`), `t4a_metal_compare`, `t4a_metal_select`, `t4a_metal_clamp` | `F32`, `C32` (`compare`/`select`/`clamp` and `div` are `F32`-only) |
+| `movement.msl` | `t4a_metal_fill_zero_view`, `t4a_metal_materialize_strided`, `t4a_metal_contiguous_to_view`, `t4a_metal_strided_to_strided`, `t4a_metal_broadcast_in_dim` | `F32`, `C32` |
+| `diagonal.msl` | `t4a_metal_extract_diagonal`, `t4a_metal_embed_diagonal_copy`, `t4a_metal_tril`, `t4a_metal_triu`, `t4a_metal_tril_view`, `t4a_metal_triu_view` | `F32`, `C32` |
+| `convert.msl` | `t4a_metal_convert` | `F32 <-> C32` only |
+| `reduce.msl` | `t4a_metal_reduce` (Unit & Plane strategies) | `Sum`/`Prod`: `F32`/`C32`; `SumSquares`/`Max`/`Min`: `F32` |
 
-Revision 10 adds the two families that had no entry — `t4a_cuda_broadcast_in_dim`
-(rank-mapped broadcast, runtime dimension map) and `t4a_cuda_concatenate_copy`
-(copy at an axis offset) — each with a revision 9 general-path twin. `reverse` and
-`scale_in_place_*` still need no entry of their own: a reversed layout (negated
-strides and a rebased offset) expresses the reversal through the movement entries,
-and the in-place factor multiply is `t4a_cuda_binary` with a scalar `rhs` and the
-destination aliasing `lhs`.
+## Support boundary and deliberate exclusions
 
-Revision 15 adds layout-taking twins of the elementwise entries —
-`t4a_cuda_strided_unary`, `_strided_binary`, `_strided_compare` and
-`_strided_select`, each with a general-path twin — so a permuted, offset, broadcast
-(stride zero) or reversed operand is read where it lies instead of being staged into
-a compact copy. Each is bit-identical to the flat entry it mirrors on a compact copy
-(a NaN result's sign and payload are unspecified). `t4a_cuda_binary` gains
-scalar-side `ADD` and `SUB` tags. See [the slice plan](docs/design/slice-strided-elementwise.md).
+The crate owns kernel source text, the C-compatible ABI, host-side validation, launch/workspace planning, and fused-expression source emission. It **never** allocates device memory, creates streams/contexts, compiles or loads modules, or synchronizes.
 
-Revision 16 adds tiled twins of two of them — `t4a_cuda_tiled_unary` and
-`t4a_cuda_tiled_binary` — which walk the domain in 32 x 32 tiles and stage a
-transposed operand through shared memory, so its read and the destination's write
-are both coalesced (tenferro-rs#2973). They are bit-identical to the strided entries;
-`select_tile_axes` says when to use them. See [the slice plan](docs/design/slice-tiled-elementwise.md).
+Deliberately excluded from this crate (see [docs/kernel-inventory.md](docs/kernel-inventory.md) for the per-symbol mapping):
 
-Revision 18 adds the softmax and normalization row families (`cuda/src/softmax.cu` and
-`cuda/src/norm.cu`, 14 `F32`/`F64` entries): `softmax`, `log_softmax`, `masked_softmax`,
-`masked_log_softmax`, `layer_norm` and `rms_norm` — forward, input VJP, norm parameter VJP,
-and split long-row partials/combine passes over `[inner, axis_len, outer]` views, in both
-contiguous (`inner == 1`) and coalesced tiled (`inner > 1`) schedules. See
-[the slice plan](docs/design/slice-nn-row-families.md).
+- **Vendor library routines**: GEMM/contractions (cuBLAS / cuTENSOR / MPS), dense decompositions (cuSOLVER), and FFT (cuFFT) stay outside this crate.
+- **WebGPU/Metal baked-layout twins**: `materialize_strided_comptime_layout_kernel` and `tiled_transpose_comptime_layout_kernel` are excluded from CUDA (replaced by runtime-layout `t4a_cuda_materialize_strided` / `_any` and `t4a_cuda_tiled_transpose`) and WebGPU GEMM packing kernels (`webgpu/kernels.rs`) are excluded.
+- **No dedicated `reverse` entry**: `reverse_kernel` is excluded as a separate symbol because a negated-stride, rebased-offset layout expresses axis reversal through `t4a_cuda_materialize_strided` / `t4a_cuda_contiguous_to_view` / `t4a_cuda_strided_to_strided`.
+- **No separate `complex{32,64}_magnitude` linalg entries**: unused in the pinned baseline and covered by `t4a_cuda_unary` (`T4A_CUDA_UNARY_ABS`).
+- **Unsupported dtype routes**: `Bool` arithmetic, integer/Bool additive scatter, and identity `convert` pairs (`src == dst`, use `t4a_cuda_copy_exact`) are rejected at planning time rather than silently admitted.
+- **Runtime / compiler / cache ownership**: NVRTC/NVCC invocation, `CUmodule`/`MTLLibrary` caching, eviction, stream ordering, and host readback of status buffers belong to the caller (see [the prepare/cache contract](docs/design/cubecl-kernel-port.md#preparation-compilation-and-private-caches) and `tests/gpu_fusion.rs`).
 
-Not implemented, deliberately: nothing in the kernel inventory. Compilation, module
-loading and artifact persistence are the caller's, per
-[the prepare contract](docs/design/cubecl-kernel-port.md#preparation-compilation-and-private-caches);
-the reference consumer in `tests/gpu_fusion.rs` shows the whole prepare/cache flow
-with NVRTC and observed compile counts.
+## Standalone external consumer example
 
-- [C kernel ABI](docs/abi/c-kernel-abi.md)
-- [Slice plan: ABI, movement, arithmetic](docs/design/slice-abi-movement-arithmetic.md)
-- [Slice plan: diagonal, windowing, validation](docs/design/slice-diagonal-window-validation.md)
-- [Slice plan: reductions](docs/design/slice-reductions.md)
-- [Slice plan: gather and scatter](docs/design/slice-gather-scatter.md)
-- [Slice plan: conversions](docs/design/slice-conversions.md)
-- [Local GPU evidence: movement and arithmetic](docs/worklogs/2026-10-20-abi-movement-arithmetic-slice.md)
-- [Local GPU evidence: diagonal, windowing, validation](docs/worklogs/2026-10-20-diagonal-window-validation-slice.md)
-- [Local GPU evidence: reductions](docs/worklogs/2026-10-20-reductions-slice.md)
-- [Local GPU evidence: gather and scatter](docs/worklogs/2026-10-20-gather-scatter-slice.md)
-- [Local GPU evidence: conversions](docs/worklogs/2026-10-20-conversions-slice.md)
-- [Slice plan: elementwise, comparison, strided combination](docs/design/slice-elementwise.md)
-- [Local GPU evidence: elementwise](docs/worklogs/2026-10-21-elementwise-slice.md)
-- [Slice plan: linalg auxiliaries](docs/design/slice-linalg-aux.md)
-- [Local GPU evidence: linalg auxiliaries](docs/worklogs/2026-10-21-linalg-aux-slice.md)
-- [Slice plan: rank-revealing QR primitives](docs/design/slice-rrqr.md)
-- [Slice plan: fused-expression emitter](docs/design/slice-fusion-emitter.md)
-- [Slice plan: Metal source set and planning](docs/design/slice-metal-elementwise.md)
-- [Local GPU evidence: Metal elementwise](docs/worklogs/2026-11-14-metal-elementwise-slice.md)
-- [Local GPU evidence: RRQR primitives](docs/worklogs/2026-10-21-rrqr-slice.md)
-- [Third-party notices](THIRD_PARTY_NOTICES.md)
+[`examples/standalone_consumer.rs`](examples/standalone_consumer.rs) links `t4a-cuda-kernels` strictly through its public API, with zero dependency on `t4a-cuda-runtime`, tenferro, CubeCL, CubeK, or internal test harnesses:
+
+- **Host-only mode (no CUDA toolkit or GPU required)** — plans launches across all ported families, composes NVRTC translation units, emits a fused CUDA kernel with its `ArtifactKey`, and verifies Metal planning:
+  ```bash
+  cargo run --example standalone_consumer
+  ```
+- **CUDA execution mode (plain `cudarc` driver + NVRTC, caller-owned context/stream/buffers/workspace)** — compiles modules with NVRTC, runs ported kernels across movement, transpose, arithmetic, elementwise, diagonal/window, direct & two-pass split reductions, gather/scatter-add, convert, linalg/RRQR, and fused emission, and checks every result against host CPU references:
+  ```bash
+  cargo run --features gpu-tests --example standalone_consumer
+  ```
+
+## Documentation
+
+- [C kernel ABI (CUDA rev 18 & Metal rev 2)](docs/abi/c-kernel-abi.md)
+- [Pinned symbol inventory and coverage table](docs/kernel-inventory.md) ([JSON](docs/kernel-inventory.json))
 - [Migration design](docs/design/cubecl-kernel-port.md)
 - [CubeCL performance preservation contract](docs/design/cubecl-performance-parity.md)
-- [Pinned source/symbol inventory](docs/kernel-inventory.md)
-- [Machine-readable inventory](docs/kernel-inventory.json)
-- [Review checklist](docs/review-checklist.md)
-
-The initial port targets elementwise operations, strided data movement/conversions, reductions, indexing/scatter, diagonal operations, and QR/LU/RRQR helper kernels currently expressed in CubeCL in tenferro-rs. Vendor GEMM/SVD/FFT implementations are tracked separately.
+- [Kernel and ABI review checklist](docs/review-checklist.md)
+- [Third-party notices](THIRD_PARTY_NOTICES.md)
+- Slice plans:
+  - [ABI, movement, arithmetic](docs/design/slice-abi-movement-arithmetic.md)
+  - [Diagonal, windowing, validation](docs/design/slice-diagonal-window-validation.md)
+  - [Reductions](docs/design/slice-reductions.md), [throughput](docs/design/slice-reduction-throughput.md), [combine load-ahead](docs/design/slice-combine-load-ahead.md), [multi-warp pass 1](docs/design/slice-pass1-multiwarp.md)
+  - [Gather and scatter](docs/design/slice-gather-scatter.md)
+  - [Conversions](docs/design/slice-conversions.md)
+  - [Elementwise, comparison, strided combination](docs/design/slice-elementwise.md), [strided elementwise (rev 15)](docs/design/slice-strided-elementwise.md), [tiled elementwise (rev 16)](docs/design/slice-tiled-elementwise.md)
+  - [Linalg auxiliaries](docs/design/slice-linalg-aux.md), [RRQR primitives](docs/design/slice-rrqr.md)
+  - [Dynamic rank (`_any`, rev 9)](docs/design/slice-dynamic-rank.md), [remaining families (rev 10)](docs/design/slice-remaining-families.md), [triangle views & dynamic update slice (rev 11)](docs/design/slice-layout-tril-dus.md)
+  - [Fused-expression emitter](docs/design/slice-fusion-emitter.md), [counter-based RNG (`cbrng.cuh`)](docs/design/slice-cbrng.md)
+  - [Softmax and normalization row families (rev 18)](docs/design/slice-nn-row-families.md)
+  - [Metal elementwise](docs/design/slice-metal-elementwise.md), [Metal structural/reduce](docs/design/slice-metal-structural.md)
+- Local GPU validation evidence: [`docs/worklogs/`](docs/worklogs/)
 
 ## Interfaces
 
-Reusable CUDA C++ source/header assets (`cuda/`) with a documented C-compatible
-kernel ABI, plus a Rust facade (`t4a_cuda_kernels`) for metadata validation and
-launch planning. The caller owns execution resources and synchronization; kernel
-APIs do not allocate device scratch or create runtime objects.
+Reusable CUDA C++ source/header assets (`cuda/`) and Metal MSL sources (`metal/`) with documented C-compatible ABIs, plus the dependency-free Rust facade (`t4a_cuda_kernels`) for metadata validation, source composition (`source::compose`, `metal::source::compose`), fused-expression emission (`fusion::emit_fusion`), and launch/workspace planning (`plan_*`, `metal::plan_*`).
 
 The fused-expression emitter (`t4a_cuda_kernels::fusion`) receives a small
 runtime-independent operation description: a dtype, the input count, a topologically
@@ -136,51 +132,28 @@ modules to its own runtimes, recomputes the grid from each `len` and reuses the 
 see the [preparation/cache contract](docs/design/cubecl-kernel-port.md#preparation-compilation-and-private-caches)
 and `tests/gpu_fusion.rs` for the reference consumer with observed NVRTC counts.
 
-Device compilation/testing is explicit; the default build and its tests do not
-initialize CUDA. The Metal device suite is the same: behind `gpu-tests-metal`, and
-only compiled on a host without Apple frameworks (it fails fast if run there).
-Published on crates.io as [`t4a-cuda-kernels`](https://crates.io/crates/t4a-cuda-kernels).
+Device compilation/testing is explicit; the default build and its tests do not initialize CUDA or Metal. Published on crates.io as [`t4a-cuda-kernels`](https://crates.io/crates/t4a-cuda-kernels).
 
 ## Continuous integration
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push to `main`
-and every pull request, on GitHub-hosted runners, never on a GPU.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push to `main` and every pull request, on GitHub-hosted runners, never on a GPU.
 
 | Job | What it proves |
 | --- | --- |
-| `rust` | `cargo fmt --check`, `cargo clippy --all-targets -D warnings`, the host test lane (`cargo test`), and that the device test suites still build (`cargo test --features gpu-tests --no-run` and `--features gpu-tests-metal --no-run`) |
+| `rust` | `cargo fmt --check`, `cargo metadata --locked --offline`, `cargo clippy --locked --all-targets -D warnings` (default, `--features gpu-tests-metal`, and `--example standalone_consumer --features gpu-tests`), host tests (`cargo test --locked`), host execution of `examples/standalone_consumer`, device test and example compilation (`cargo test --locked --features gpu-tests --no-run`, `--features gpu-tests-metal --no-run`, and `cargo build --locked --example standalone_consumer --features gpu-tests`), and rustdoc build (`cargo doc --locked --no-deps`) |
 | `kernel-compile` | every `cuda/src/*.cu` compiles with `nvcc -std=c++17 -cubin -arch=sm_80 -I cuda/include`, so does `tests/cuda/cbrng_kernels.cu` with `--fmad=false`, and so does every golden case of the fused-expression emitter (written out by `tests/fusion_golden.rs`, compiled with no include path), using the CUDA 12.6.3 toolkit installed by `Jimver/cuda-toolkit` (installer cached between runs) on `ubuntu-22.04` |
 
-The host test lane is exactly the test set that needs no CUDA: each `tests/gpu_*.rs`
-target declares `required-features = ["gpu-tests"]`, so a default `cargo test` runs
-`tests/planning.rs` (88 host-planning tests), `tests/fusion.rs`,
-`tests/fusion_strided.rs` and `tests/fusion_golden.rs` (the emitter, its strided
-planning and its golden sources) and nothing that touches a device. `tests/metal_kernels.rs` is the same shape
-for Metal (`required-features = ["gpu-tests-metal"]`), so the host lane runs
-`tests/metal_planning.rs` and never opens a Metal device. The `gpu-tests` feature
-binds `cudarc` and `gpu-tests-metal` binds `t4a-metal-runtime`; both suites need a
-real device, so CI only compiles them. Numerical validation of
-the kernels runs on the maintainer's local A100 (`cargo test --features gpu-tests`)
-and, for Metal, on the local M5 Max (`cargo test --features gpu-tests-metal`), and is
-recorded in `docs/worklogs/`; this repository has no hosted GPU gate, by
-design rather than by omission.
+The host test lane is exactly the test set that needs no GPU: each `tests/gpu_*.rs` target declares `required-features = ["gpu-tests"]`, so a default `cargo test` runs `tests/planning.rs`, `tests/fusion.rs`, `tests/fusion_strided.rs`, `tests/fusion_golden.rs` (the emitter, its strided planning and its golden sources), `tests/harness_lookup.rs`, and `tests/metal_planning.rs` and touches no device. `tests/metal_kernels.rs` declares `required-features = ["gpu-tests-metal"]`. Numerical GPU validation runs on local hardware (`cargo test --features gpu-tests` on A100; `cargo test --features gpu-tests-metal` on Apple Silicon) and is recorded in [`docs/worklogs/`](docs/worklogs/); this repository has no hosted GPU gate, by design rather than by omission.
 
 ## Review and merge gate
 
-The required check is the organization's common **`verdict at head`**
-([`.github/workflows/xreview-labels.yml`](.github/workflows/xreview-labels.yml),
-which calls `tensor4all/.github/.github/workflows/xreview-labels.yml@main`). It is
-model-name independent: it accepts a cross-provider review whose body carries a
-line-initial `VERDICT: APPROVE` (or `VERDICT: CHANGES`) and a line naming the head
-it reviewed, `Reviewed head: `<sha>``. A review of an older head does not count, and
-a push makes the check red again until the new head is approved.
+The required check is the organization's common **`verdict at head`** ([`.github/workflows/xreview-labels.yml`](.github/workflows/xreview-labels.yml), which calls `tensor4all/.github/.github/workflows/xreview-labels.yml@main`). It is model-name independent: it accepts a cross-provider review whose body carries a line-initial `VERDICT: APPROVE` (or `VERDICT: CHANGES`) and a line naming the head it reviewed, `Reviewed head: <sha>`. A review of an older head does not count, and a push makes the check red again until the new head is approved.
 
-Nobody may hand-write a model name or a marker to pass a gate, and a gate that will
-not pass goes back to the owner: no bypass, no admin merge, no pretend comment.
+Nobody may hand-write a model name or a marker to pass a gate, and a gate that will not pass goes back to the owner: no bypass, no admin merge, no pretend comment.
 
 ## Related repositories
 
-- [t4a-gpu-backend](https://github.com/tensor4all/t4a-gpu-backend): execution foundations, including t4a-cuda-runtime.
+- [t4a-gpu-backend](https://github.com/tensor4all/t4a-gpu-backend): execution foundations, including `t4a-cuda-runtime` and `t4a-metal-runtime`.
 - [tenferro-rs](https://github.com/tensor4all/tenferro-rs): the consumer that supplies Tensor, graph and AD semantics (its CUDA backend since tenferro 0.8).
 
 Development follows the applicable [tensor4all agent rules](https://github.com/tensor4all/tensor4all-agent-rules/blob/main/rules/index.md). Before a source translation, preserve and audit the inherited notices described in the design.

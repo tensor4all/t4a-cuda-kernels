@@ -1085,10 +1085,10 @@ Fast/general pairs, per source:
 
 | Source | Pairs |
 | --- | --- |
-| `movement.cu` | `fill_zero_view`, `materialize_strided`, `contiguous_to_view`, `strided_to_strided` |
+| `movement.cu` | `fill_zero_view`, `materialize_strided`, `contiguous_to_view`, `strided_to_strided`, `broadcast_in_dim`, `concatenate_copy` |
 | `window.cu` | `slice`, `dynamic_slice`, `dynamic_update_slice`, `pad` (the general `pad` takes `edge_low` and `interior` only; `edge_high` is a by-value extent input that the facade folds into `out_layout`) |
 | `diagonal.cu` | `extract_diagonal`, `embed_diagonal_copy`, `tril_view`, `triu_view` |
-| `elementwise.cu` | `combined_strided`, `strided_unary`, `strided_binary`, `strided_compare`, `strided_select`, `tiled_unary`, `tiled_binary` |
+| `elementwise.cu` | `combined_strided`, `strided_unary`, `strided_binary`, `strided_compare`, `strided_select` |
 | `gather_scatter.cu` | `gather`, `scatter_add` |
 | `reduce.cu` | `reduce`, `reduce_partials` |
 | `linalg_aux.cu` | `fill_one`, `matrix_adjoint`, `householder_explicit_v`, `identity_shifted`, `qr_phase`, `qr_apply_phase`, `upper_trapezoidal_violation`, `householder_assemble`, `lu_extract_outputs`, `lu_apply_pivots` |
@@ -1099,8 +1099,8 @@ arguments with each rank-bearing parameter replaced by its `_any` form.
 
 The general path is numerically identical to the fast path: the same formulas, the
 same fold objects and the same per-output accumulation order. It does not inherit
-the fast path's unrolled eight-slot tricks, so its bodies keep no rank-sized state
-and read a runtime axis with a direct subscript.
+the fast path's fixed-capacity `T4A_CUDA_MAX_RANK` arrays or masked select helpers,
+so its bodies keep no rank-sized state and read a runtime axis with a direct subscript.
 
 [`docs/design/slice-dynamic-rank.md`](../design/slice-dynamic-rank.md) §1 records
 why the linalg and RRQR entries are in scope although issue #13's scope line
@@ -1219,30 +1219,71 @@ proof, as it already is in the consumer planners.
 
 ## Specialization record
 
-Every compiled parameter of a static entry is classified as rank, operation
-attribute or algorithm configuration, per the [performance preservation
-contract](../design/cubecl-performance-parity.md) §1. Concrete extents, strides,
-offsets, lengths, starts and padding/window amounts are runtime arguments
-everywhere: no entry is compiled per shape, and no shape value enters a compiled
-constant. The variants below are algorithm configuration, they are selected from
-runtime values by a launch-uniform branch inside the single ABI symbol, and they
-are the complete set the facade can request.
+Every parameter of the CUDA ABI and fused-expression emitter is classified by
+`t4a_cuda_kernels::PARAMETER_TABLE` (`src/specialization.rs`) into either a
+**compiled parameter** (may specialize compiled code and enters the artifact key)
+or a **runtime value** (passed as a launch argument only; never enters emitted
+constants or artifact keys), per the [performance preservation
+contract](../design/cubecl-performance-parity.md) §1:
+
+| Parameter class | Boundary | Enters artifact key | ABI examples | Native CUDA treatment |
+| --- | --- | --- | --- | --- |
+| `dtype` | Compiled | yes | `DType`, `(dst_dtype, src_dtype)`, `(dtype, index_dtype)`, `FusionPlan::dtype` | Selects typed kernel/template instantiation and enters the artifact key. |
+| `rank_class` | Compiled | yes | `RankVariant::Fast` (`rank <= MAX_RANK`) vs `RankVariant::General` (`_any` twin) | Host selects fast vs `_any` symbol; enters the artifact key. |
+| `axis_map` | Compiled | yes | `Permutation`, `BroadcastDims`, `Gather`/`Scatter` dimension maps (excluding `slice_sizes`), `DiagonalAxes`, `ReduceAxis`, `TileAxes`, `ConcatAxis`, `StaticSliceSteps` | Structural axis mapping enters the artifact key; concrete extents, tensor strides and starts stay runtime. |
+| `algorithm_config` | Compiled | yes | `TransposeConfig`, `ReduceOp`/`ReduceStrategy`, `UnaryOp`, `BinaryOp`/`ScalarSide`, `CompareOp`, `StridedOp`, `StridedBinaryOp`, `SoftmaxFlags`/`NormFlags`, `FusionPlan` op graph | Selects compiled algorithm/mode variant and enters the artifact key; split chunk counts stay runtime, and so do the 32/64-bit index width (`IndexWidth`) and the contiguous/tiled `RowSchedule`, which the symbol derives from runtime sizes at launch (see below). |
+| `unrolled_small_rank_layout` | Compiled | yes | `SmallRankLayout::{None, ByValueFixedCap, DeviceDynamicRank}` | Classifies fixed-capacity by-value POD vs device `_any` transport; the concrete rank stays a runtime POD field, and extents/strides/offsets are never baked (WebGPU/Metal `*_comptime_layout_kernel` twins are excluded). |
+| `size` | Runtime | no | `Layout::extents`, `len`, `out_len`, `in_len`, `dst_fast_extent`, `src_fast_extent`, `batches`, `rows`, `cols`, `inner`/`axis_len`/`outer`, `chunks`/`chunk_len`, `row_chunks`/`chunk_rows`, `GatherPlan::slice_sizes` | Runtime launch argument only; launch geometry and workspace are recomputed separately. |
+| `stride` | Runtime | no | `Layout::strides` (signed and broadcast 0), `batch_stride`, validation `stride`, `CMaskMap` strides | Runtime launch argument only; carried by value in PODs or device geometry in `_any`. |
+| `offset` | Runtime | no | `Layout::offset`, `src_offset`, slice starts, dynamic starts, pad `edge_low`/`edge_high`/`interior`, `axis_offset`, diagonal `k` | Runtime launch argument only; never enters emitted constants or artifact keys. |
+| `scalar` | Runtime | no | `CombinedStrided` `alpha`/`beta`, `Norm` `eps`, validation bounds, scalar operand values, buffer pointers | Runtime launch argument only (distinct from expression literals in `FusionOperand::Const`). |
+
+### Static compiled variants
+
+The static translation units export C-ABI symbols whose internal variants are
+selected from runtime tags/configs by launch-uniform branches (or by host symbol
+selection between fast and `_any` twins). No static entry is compiled per shape,
+and no shape value enters a compiled constant:
 
 | Entry | Compiled variants | Selection |
 | --- | --- | --- |
 | `t4a_cuda_tiled_transpose` | `tile ∈ {8,16,32}` × `block_rows ∈ {4,8,16}` × `padding ∈ {0,1}` × `vector_width ∈ {1,2,4}` (54 tile bodies per dtype), each with its row-loop unroll factor (4 for `tile = 32`, 2 otherwise) | the runtime `config` fields, by a uniform switch; a configuration outside the facade's set performs no work, like an unknown dtype |
 | `t4a_cuda_tiled_transpose` | 32-bit and 64-bit element indices | every argument that the narrow body declares as a 32-bit `int` must fit the signed 32-bit range before the cast: `src_offset`, `batch_stride`, `dst_fast_extent`, `src_fast_extent` are all non-negative and at most `2^31-1`, and the last reachable index `src_offset + (batches-1)*batch_stride + dst_fast_extent*src_fast_extent - 1` is at most `2^31-1` too. Testing only that span is not enough: an extent of `2^31` with the other extent one has a last index of `2^31-1` while its own value does not fit. Otherwise the generic 64-bit body runs |
 | `t4a_cuda_materialize_strided`, `t4a_cuda_contiguous_to_view`, `t4a_cuda_strided_to_strided`, `t4a_cuda_fill_zero_view` | 32-bit and 64-bit quotient walk of the coordinate decode; the element address, the strides and the offset are 64-bit in both | `len <= INT32_MAX`, where `len` is the logical count and therefore the extent product, so every extent and every quotient fits 32 bits before anything is cast; otherwise the 64-bit decoder runs |
-| every other entry | dtype, plus the op/strategy tags of the reduction and elementwise entries | runtime tags |
+| every other entry | dtype, plus the op/strategy/flag tags of the reduction, elementwise and row-family entries | runtime tags |
 | `t4a_cuda_broadcast_in_dim` | the dimension map is a by-value `t4a_cuda_axis_values` (bounded by `T4A_CUDA_MAX_RANK`) or a device-resident int64 array in the `_any` form | the host: the map is runtime data, never a compiled constant, so one module serves every map of a rank |
-| every rank-walking entry (`t4a_cuda_layout`, `t4a_cuda_axis_values`, gather/scatter plan parameters) | fast path (rank <= 25, unrolled literal subscripts) and general path (`_any` symbol, runtime-bounded walk, geometry in device memory) | the **host** selects the symbol from every participating rank and map length. The variant is therefore host-side, never a launch-uniform branch inside one symbol, and the symbol name is part of the consumer's artifact / prepared-plan key so the two variants cannot share a cached module. Concrete ranks, extents and map lengths stay runtime values in both |
+| every rank-walking entry (`t4a_cuda_layout`, `t4a_cuda_axis_values`, gather/scatter plan parameters) | fast path (`rank <= 25`, by-value fixed-capacity POD; unrolled decode in `t4a_cuda_decode` and runtime `#pragma unroll 1` axis walks in gather/scatter/movement/diagonal/window) and general path (`_any` symbol, runtime-bounded walk, geometry in device memory) | the **host** selects the symbol from every participating rank and map length. Both symbols live in the same translation unit and share its module artifact, while their specialization keys differ by symbol and `RankVariant`. Concrete ranks, extents and map lengths stay runtime values in both |
+
+### Artifact keys
+
+The Rust facade provides canonical length-prefixed `ArtifactKey` builders for
+both cache granularities:
+
+- `specialization_artifact_key(&KernelSpecialization, options, target, compiler)`:
+  keys on `ABI_REVISION`, module name, resolved symbol (`Fast` or `_any`), all
+  five compiled parameter classes (`dtype`, `rank_class`, `small_rank_layout`,
+  `axis_map`, `algorithm`), the complete composed CUDA source (`abi.cuh` + `.cu`),
+  and the caller's compiler options, target and compiler identity. Runtime sizes,
+  strides, offsets and scalars cannot enter the struct or key.
+- `module_artifact_key(&source::Module, options, target, compiler)`:
+  keys on `ABI_REVISION`, module name, the complete composed CUDA source, and
+  compiler options, target and compiler identity for callers compiling each
+  translation unit once.
+- `artifact_key(&EmittedFusion, options, target, compiler)`:
+  keys a generated `t4a_fused_elementwise` source on `ABI_REVISION`, entry name,
+  dtype, input/output counts, full self-contained source and compiler identity.
 
 Rank stays a runtime argument in every entry (the layout POD carries it), and so
 do the reduction split policy, the reduction order and the shuffle topology; none
-of them is a compiled variant. The two index-width variants change no result: they
-replace a 64-bit quotient by a 32-bit one over a proved range and keep the same
-64-bit address arithmetic, so the element index, and with it every value, is
-identical.
+of them is a compiled variant. The index width and the row schedule are not
+compiled variants either: each is chosen by a launch-uniform branch on runtime
+sizes inside one symbol (`t4a_cuda_decode_fits_narrow(len)` and the
+`t4a_cuda_tiled_transpose` guard in `movement.cu`, the `inner == 1` branch in
+`softmax.cu` and `norm.cu`), so a `KernelSpecialization` carries neither and calls
+on both sides of the line share one key. The two index-width variants
+change no result: they replace a 64-bit quotient by a 32-bit one over a proved
+range and keep the same 64-bit address arithmetic, so the element index, and with
+it every value, is identical.
 
 ## Launch geometry
 

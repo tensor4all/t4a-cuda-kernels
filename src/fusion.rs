@@ -259,6 +259,11 @@ pub struct ArtifactKey {
 }
 
 impl ArtifactKey {
+    /// Construct a key from canonical length-prefixed material.
+    pub(crate) fn from_material(material: Vec<u8>) -> Self {
+        ArtifactKey { material }
+    }
+
     /// The key material, for a caller that wants to store or hash it.
     pub fn material(&self) -> &[u8] {
         &self.material
@@ -796,12 +801,12 @@ pub fn artifact_key(
     ArtifactKey { material }
 }
 
-fn push_field(material: &mut Vec<u8>, field: &[u8]) {
+pub(crate) fn push_field(material: &mut Vec<u8>, field: &[u8]) {
     material.extend_from_slice(&(field.len() as u64).to_le_bytes());
     material.extend_from_slice(field);
 }
 
-fn push_text(material: &mut Vec<u8>, field: &str) {
+pub(crate) fn push_text(material: &mut Vec<u8>, field: &str) {
     push_field(material, field.as_bytes());
 }
 

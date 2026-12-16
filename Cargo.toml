@@ -199,3 +199,10 @@ required-features = ["gpu-tests"]
 name = "bench_movement_68_rank"
 path = "examples/bench_movement_68_rank.rs"
 required-features = ["gpu-tests"]
+
+# Standalone external consumer (t4a-cuda-kernels#77): default build runs host
+# planning, source composition and fusion emission with no CUDA dependency;
+# `--features gpu-tests` compiles via NVRTC and runs ported ops with plain cudarc.
+[[example]]
+name = "standalone_consumer"
+path = "examples/standalone_consumer.rs"

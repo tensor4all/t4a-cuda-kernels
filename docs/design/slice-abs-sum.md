@@ -10,4 +10,5 @@ use plain Sum for the second launch when split. Wire all four static/dynamic
 single/partial dispatchers, with no additional buffer or kernel entry.
 
 Check capability, planner geometry, split combine, and fixed exact CPU reference
-values. Add an ignored CUDA harness test; no A100 is available in the worker slots.
+values. The CUDA harness test runs without `#[ignore]` when `gpu-tests` is
+enabled. The recorded A100 run (Slurm job 13683) passed for F32 and F64.

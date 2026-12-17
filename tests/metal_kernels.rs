@@ -2411,6 +2411,7 @@ fn reductions_match_their_references() {
                     ReduceOp::Min => {
                         f64::from(values.iter().copied().fold(f32::INFINITY, f32::min))
                     }
+                    ReduceOp::AbsSum => unreachable!("not supported on Metal"),
                 };
                 if matches!(op, ReduceOp::Max | ReduceOp::Min) {
                     assert_eq!(

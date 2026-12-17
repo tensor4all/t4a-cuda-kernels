@@ -29,7 +29,7 @@ extern "C" __global__ void t4a_fused_elementwise(double* out0, double* out1, con
 {
   "format": "t4a-fused-elementwise-manifest/1",
   "entry": "t4a_fused_elementwise",
-  "abi_revision": 18,
+  "abi_revision": 19,
   "dtype": "f64",
   "layout": "contiguous",
   "rank": null,
@@ -100,7 +100,7 @@ extern "C" __global__ void t4a_fused_elementwise(double* out0, double* out1, con
 {
   "format": "t4a-fused-elementwise-manifest/1",
   "entry": "t4a_fused_elementwise",
-  "abi_revision": 18,
+  "abi_revision": 19,
   "dtype": "f64",
   "layout": "strided",
   "rank": 0,
@@ -175,7 +175,7 @@ extern "C" __global__ void t4a_fused_elementwise(double* out0, double* out1, con
 {
   "format": "t4a-fused-elementwise-manifest/1",
   "entry": "t4a_fused_elementwise",
-  "abi_revision": 18,
+  "abi_revision": 19,
   "dtype": "f64",
   "layout": "strided",
   "rank": 1,
@@ -253,7 +253,7 @@ extern "C" __global__ void t4a_fused_elementwise(double* out0, double* out1, con
 {
   "format": "t4a-fused-elementwise-manifest/1",
   "entry": "t4a_fused_elementwise",
-  "abi_revision": 18,
+  "abi_revision": 19,
   "dtype": "f64",
   "layout": "strided",
   "rank": 2,
@@ -335,7 +335,7 @@ extern "C" __global__ void t4a_fused_elementwise(double* out0, double* out1, con
 {
   "format": "t4a-fused-elementwise-manifest/1",
   "entry": "t4a_fused_elementwise",
-  "abi_revision": 18,
+  "abi_revision": 19,
   "dtype": "f64",
   "layout": "strided",
   "rank": 4,

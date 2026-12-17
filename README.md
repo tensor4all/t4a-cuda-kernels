@@ -6,7 +6,7 @@ Runtime-independent CUDA (and Metal MSL) kernels for tensor4all and external GPU
 
 ## Status
 
-- **CUDA ABI revision 18** (`cuda/src/*.cu`, `cuda/include/t4a/abi.cuh`): **78** fast-path entries (`Entry::ALL`, fixed-array rank cap `T4A_CUDA_MAX_RANK = 25`) plus **40** dynamic-rank general-path twins (`GeneralEntry::ALL`, `*_any` with device-resident geometry, unbounded rank) = **118 exported CUDA kernel symbols** across 13 translation units.
+- **CUDA ABI revision 19** (`cuda/src/*.cu`, `cuda/include/t4a/abi.cuh`): **78** fast-path entries (`Entry::ALL`, fixed-array rank cap `T4A_CUDA_MAX_RANK = 25`) plus **40** dynamic-rank general-path twins (`GeneralEntry::ALL`, `*_any` with device-resident geometry, unbounded rank) = **118 exported CUDA kernel symbols** across 13 translation units.
 - **Fused element-wise source emitter** (`t4a_cuda_kernels::fusion`): emits self-contained CUDA C++ (`t4a_fused_elementwise`) with canonical `ArtifactKey` material and runtime `len`; compilation and module caching remain with the caller.
 - **Counter-based RNG header** (`cuda/include/t4a/cbrng.cuh`, revision 2): Philox4x32-10 and Threefry2x32-20 block functions and operation templates (`--fmad=false`, zero `#include`s).
 - **Metal MSL ABI revision 2** (`metal/src/*.msl`, `metal/include/t4a/abi.msl`, `t4a_cuda_kernels::metal`): **24** MSL entries in `F32` and `C32` across 5 modules (`T4A_METAL_MAX_RANK = 8`), with explicit refusal for everything else.
@@ -14,7 +14,7 @@ Runtime-independent CUDA (and Metal MSL) kernels for tensor4all and external GPU
 
 ## Supported operations
 
-### CUDA kernels (`t4a_cuda_*`, ABI revision 18)
+### CUDA kernels (`t4a_cuda_*`, ABI revision 19)
 
 Rows marked with `_any` also export a dynamic-rank general-path twin (`<symbol>_any`) taking `t4a_cuda_layout_any` / `t4a_cuda_axis_values_any` / `t4a_cuda_{gather,scatter}_plan_any` for ranks above `T4A_CUDA_MAX_RANK = 25`.
 
@@ -34,7 +34,7 @@ Rows marked with `_any` also export a dynamic-rank general-path twin (`<symbol>_
 | Diagonal & triangle views (`diagonal.cu`) | `t4a_cuda_extract_diagonal`, `t4a_cuda_embed_diagonal_copy`, `t4a_cuda_tril_view`, `t4a_cuda_triu_view` | yes | all |
 | Windowing (`window.cu`) | `t4a_cuda_slice`, `t4a_cuda_dynamic_slice`, `t4a_cuda_dynamic_update_slice`, `t4a_cuda_pad` | yes | all data dtypes (`dynamic_slice` / `dynamic_update_slice` starts: `F32`/`F64`/`I32`/`I64`) |
 | Validation status (`validation.cu`) | `t4a_cuda_init_validation`, `t4a_cuda_validate_float_indices`, `t4a_cuda_extract_invalid_float_index`, `t4a_cuda_validate_real_cast`, `t4a_cuda_extract_invalid_real_cast` | no | `F32`, `F64` |
-| Single-axis reductions (`reduce.cu`) | `t4a_cuda_reduce` (unit / plane / combine), `t4a_cuda_reduce_partials` (split pass 1) | yes | `Sum`/`Prod`: `F32`/`F64`/`I32`/`I64`/`C32`/`C64`; `SumSquares`: `F32`/`F64`; `Max`/`Min`: `F32`/`F64`/`I32`/`I64` |
+| Single-axis reductions (`reduce.cu`) | `t4a_cuda_reduce` (unit / plane / combine), `t4a_cuda_reduce_partials` (split pass 1) | yes | `Sum`/`Prod`: `F32`/`F64`/`I32`/`I64`/`C32`/`C64`; `SumSquares`/`AbsSum`: `F32`/`F64`; `Max`/`Min`: `F32`/`F64`/`I32`/`I64` |
 | Gather & additive scatter (`gather_scatter.cu`) | `t4a_cuda_gather`, `t4a_cuda_scatter_add` | yes | `gather`: all data dtypes + `F32`/`F64`/`I32`/`I64` indices; `scatter_add`: `F32`/`F64`/`C32`/`C64` |
 | Dtype conversion (`convert.cu`) | `t4a_cuda_convert` | no | all 42 unequal pairs of the 7 dtypes |
 | Linalg auxiliaries (`linalg_aux.cu`) | `t4a_cuda_fill_one`, `t4a_cuda_matrix_adjoint`, `t4a_cuda_householder_explicit_v`, `t4a_cuda_identity_shifted`, `t4a_cuda_qr_phase`, `t4a_cuda_qr_apply_phase`, `t4a_cuda_upper_trapezoidal_violation`, `t4a_cuda_householder_assemble`, `t4a_cuda_lu_extract_outputs`, `t4a_cuda_lu_apply_pivots` | yes | `fill_one`/`upper_trapezoidal_violation`: all; `qr_*`/`lu_extract_outputs`: `F32`/`F64`/`C32`/`C64`; others: `F32`/`F64`/`I32`/`I64`/`C32`/`C64` |

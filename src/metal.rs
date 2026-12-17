@@ -591,6 +591,9 @@ pub fn plan_reduce(
     check_dtype(Entry::Reduce, dtype)?;
     require_mirror_rank(out_layout)?;
     require_mirror_rank(in_layout)?;
+    if op == crate::ReduceOp::AbsSum {
+        return Err(crate::Error::UnsupportedOp);
+    }
     let (reduce_len, output_len) =
         crate::reduce_problem(dtype, op, out_layout, out_len, in_layout, in_len, axis)?;
     // A plane lane steps by the threadgroup width, so the axis must fit the 32-bit

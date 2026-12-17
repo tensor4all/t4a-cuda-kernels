@@ -219,7 +219,7 @@ MSL differences recorded:
 ### 2.4 `Entry::Reduce`
 
 The tags equal `ReduceOp::tag()` and `ReduceStrategy::tag()`. Served dtype/op pairs are
-`ReduceOp::supports(dtype)` ∩ `metal::DTYPES`: Sum/Prod on f32 and c32, SumSquares on
+CUDA `ReduceOp::supports(dtype)` ∩ `metal::DTYPES`, excluding CUDA-only `AbsSum`: Sum/Prod on f32 and c32, SumSquares on
 f32, Max/Min on f32. U4 slice 3's policy is "MPS first, MSL where MPS cannot serve", so
 this MSL entry is the fallback (at least `prod`), not the engine's default path.
 

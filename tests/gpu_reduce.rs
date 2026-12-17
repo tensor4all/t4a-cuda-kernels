@@ -103,12 +103,14 @@ fn reference(values: &[f64], extents: &[i64], axis: usize, op: ReduceOp) -> Vec<
                 acc = Some(match acc {
                     None => match op {
                         ReduceOp::SumSquares => value * value,
+                        ReduceOp::AbsSum => value.abs(),
                         _ => value,
                     },
                     Some(current) => match op {
                         ReduceOp::Sum => current + value,
                         ReduceOp::Prod => current * value,
                         ReduceOp::SumSquares => current + value * value,
+                        ReduceOp::AbsSum => current + value.abs(),
                         ReduceOp::Max => {
                             if current.is_nan() {
                                 current
@@ -1920,6 +1922,7 @@ fn walk_reference(values: &[f64], op: ReduceOp) -> f64 {
     };
     match op {
         ReduceOp::Sum => values.iter().sum(),
+        ReduceOp::AbsSum => values.iter().map(|value| value.abs()).sum(),
         ReduceOp::SumSquares => values.iter().map(|value| value * value).sum(),
         ReduceOp::Max => values
             .iter()
@@ -2304,6 +2307,34 @@ fn reduce_at_lead<T: WalkValue>(
         plane_width,
     );
     (partials, total)
+}
+
+#[test]
+// No A100 is available in the worker slots.
+#[ignore = "A100 verification deferred"]
+fn abs_sum_direct_and_split() {
+    let session = Session::new("reduce");
+    assert_eq!(
+        reduce_at_lead(&session, &[-1.0_f32, 2.0, -3.0], 0, ReduceOp::AbsSum, 32).1,
+        6.0
+    );
+    assert_eq!(
+        reduce_at_lead(&session, &[-1.0_f64, 2.0, -3.0], 0, ReduceOp::AbsSum, 32).1,
+        6.0
+    );
+    for len in [64, 8448] {
+        let mut values = vec![-2.0_f32; len];
+        values[0] = 1.0;
+        assert_eq!(
+            reduce_at_lead(&session, &values, 0, ReduceOp::AbsSum, 32).1,
+            (2 * len - 1) as f32
+        );
+        let values: Vec<_> = values.into_iter().map(f64::from).collect();
+        assert_eq!(
+            reduce_at_lead(&session, &values, 0, ReduceOp::AbsSum, 32).1,
+            (2 * len - 1) as f64
+        );
+    }
 }
 
 #[test]
@@ -2824,6 +2855,7 @@ fn device_fold<T: CombineValue>(op: ReduceOp, acc: T, value: T) -> T {
         }
         ReduceOp::Max => device_extremum(acc, value, true),
         ReduceOp::Min => device_extremum(acc, value, false),
+        ReduceOp::AbsSum => unreachable!("not part of the payload regression matrix"),
     }
 }
 

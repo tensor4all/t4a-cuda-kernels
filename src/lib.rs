@@ -160,7 +160,7 @@ pub mod source {
 /// device memory, selected through [`RankVariant`].
 pub const MAX_RANK: usize = 25;
 /// Version of the C ABI described by this crate.
-pub const ABI_REVISION: u32 = 18;
+pub const ABI_REVISION: u32 = 19;
 /// Threads per block for the flat (element-wise) entries.
 pub const FLAT_BLOCK: u32 = 256;
 /// Lanes per block for the plane-reduction entries: one 32-lane plane per block.
@@ -3567,15 +3567,18 @@ pub enum ReduceOp {
     SumSquares,
     Max,
     Min,
+    /// Sum of the absolute values of real inputs.
+    AbsSum,
 }
 
 impl ReduceOp {
-    pub const ALL: [ReduceOp; 5] = [
+    pub const ALL: [ReduceOp; 6] = [
         ReduceOp::Sum,
         ReduceOp::Prod,
         ReduceOp::SumSquares,
         ReduceOp::Max,
         ReduceOp::Min,
+        ReduceOp::AbsSum,
     ];
 
     pub const fn tag(self) -> i32 {
@@ -3585,6 +3588,7 @@ impl ReduceOp {
             ReduceOp::SumSquares => 2,
             ReduceOp::Max => 3,
             ReduceOp::Min => 4,
+            ReduceOp::AbsSum => 5,
         }
     }
 
@@ -3599,7 +3603,7 @@ impl ReduceOp {
                 DType::C32,
                 DType::C64,
             ],
-            ReduceOp::SumSquares => &[DType::F32, DType::F64],
+            ReduceOp::SumSquares | ReduceOp::AbsSum => &[DType::F32, DType::F64],
             ReduceOp::Max | ReduceOp::Min => &[DType::F32, DType::F64, DType::I32, DType::I64],
         }
     }
@@ -3608,11 +3612,11 @@ impl ReduceOp {
         self.supported_dtypes().contains(&dtype)
     }
 
-    /// Operation of the combine pass: sum-of-squares partials are already
-    /// squared, so their combine is a plain sum.
+    /// Operation of the combine pass: partials already include any input
+    /// transform, so sum of squares and absolute sum combine with plain sum.
     pub const fn combine(self) -> ReduceOp {
         match self {
-            ReduceOp::SumSquares => ReduceOp::Sum,
+            ReduceOp::SumSquares | ReduceOp::AbsSum => ReduceOp::Sum,
             other => other,
         }
     }

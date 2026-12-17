@@ -1005,6 +1005,48 @@ fn reduction_dtype_gates_follow_the_operation() {
 }
 
 #[test]
+fn abs_sum_capability_and_geometry() {
+    let op = ReduceOp::AbsSum;
+    assert!(ReduceOp::ALL.contains(&op));
+    assert_eq!(op.tag(), 5);
+    assert!(include_str!("../cuda/include/t4a/abi.cuh").contains("T4A_CUDA_REDUCE_ABS_SUM = 5"));
+    assert_eq!(op.supported_dtypes(), &[DType::F32, DType::F64]);
+    assert_eq!(op.combine(), ReduceOp::Sum);
+    for dtype in [DType::F32, DType::F64] {
+        for len in [3, 64, 512, 8448] {
+            for rank in [2, 26] {
+                let mut shape = vec![1; rank];
+                shape[..2].copy_from_slice(&[len, 4]);
+                let input = WideLayout::compact(shape.clone()).unwrap();
+                shape[0] = 1;
+                let output = WideLayout::compact(shape).unwrap();
+                let plan =
+                    |dtype, op| plan_reduction(dtype, op, &output, 4, &input, len * 4, 0, 32);
+                assert_eq!(
+                    plan(dtype, op).unwrap(),
+                    plan(dtype, ReduceOp::Sum).unwrap()
+                );
+                assert_eq!(plan(DType::C64, op), Err(Error::UnsupportedDType));
+            }
+        }
+    }
+}
+
+#[test]
+fn abs_sum_cpu_reference() {
+    for (values, expected) in [([-1.0_f64, 2.0, -3.0], 6.0), ([-0.0, -4.0, 1.0], 5.0)] {
+        assert_eq!(values.into_iter().map(f64::abs).sum::<f64>(), expected);
+        assert_eq!(
+            values.into_iter().map(|x| (x as f32).abs()).sum::<f32>(),
+            expected as f32
+        );
+    }
+    assert_eq!((-0.0_f64).abs().to_bits(), 0);
+    assert!((-f64::INFINITY).abs().is_infinite());
+    assert!(f64::NAN.abs().is_nan());
+}
+
+#[test]
 fn reduction_plan_applies_the_auto_policy() {
     // Short axis: one direct pass.
     let (input, output) = reduced_layouts(&[64, 4], 0);
@@ -4591,7 +4633,7 @@ fn revision_16_tiled_elementwise_planners() {
 #[test]
 fn the_rank_cap_is_25_and_the_mirror_is_416_bytes() {
     assert_eq!(MAX_RANK, 25);
-    assert_eq!(ABI_REVISION, 18);
+    assert_eq!(ABI_REVISION, 19);
     assert_eq!(std::mem::size_of::<CLayout>(), 16 + 2 * 8 * 25);
     // Largest by-value kernel parameter block across all `__global__` entries is
     // `t4a_cuda_gather` (cuda/src/gather_scatter.cu:454): three 64-bit pointers,
@@ -4656,7 +4698,7 @@ use t4a_cuda_kernels::{
 
 #[test]
 fn revision_18_entries_and_abi_constants_match_header() {
-    assert_eq!(ABI_REVISION, 18);
+    assert_eq!(ABI_REVISION, 19);
     assert_eq!(Entry::ALL.len(), 78);
     assert_eq!(std::mem::size_of::<CMaskMap>(), 40);
     assert_eq!(std::mem::align_of::<CMaskMap>(), 8);

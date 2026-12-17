@@ -2237,6 +2237,7 @@ fn reduce_serial(op: ReduceOp, values: &[f32]) -> f32 {
             ReduceOp::SumSquares => acc + value * value,
             ReduceOp::Max => nan_max(acc, value),
             ReduceOp::Min => nan_min(acc, value),
+            ReduceOp::AbsSum => unreachable!("not supported on Metal"),
         };
     }
     acc

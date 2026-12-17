@@ -1,4 +1,4 @@
-# C kernel ABI (revision 18)
+# C kernel ABI (revision 19)
 
 Every entry is an `extern "C" __global__` CUDA function in `cuda/src/`. A caller
 loads the compiled module into its own context, looks the symbol up by the name
@@ -22,7 +22,7 @@ and revision; it is documented at the end of this file under "Metal: the
 
 ## Revision
 
-`T4A_CUDA_ABI_REVISION == 18`. Revision 2 added `t4a_cuda_axis_values` and the
+`T4A_CUDA_ABI_REVISION == 19`. Revision 2 added `t4a_cuda_axis_values` and the
 diagonal, windowing and validation-status entries; revision 3 added the reduction
 entries; revision 4 added gather and additive scatter; revision 5 added the dtype
 conversion entry; revision 6 added the elementwise, comparison and
@@ -272,7 +272,7 @@ Contract notes:
 ```c
 typedef enum {
   T4A_CUDA_REDUCE_SUM = 0, T4A_CUDA_REDUCE_PROD = 1, T4A_CUDA_REDUCE_SUM_SQUARES = 2,
-  T4A_CUDA_REDUCE_MAX = 3, T4A_CUDA_REDUCE_MIN = 4,
+  T4A_CUDA_REDUCE_MAX = 3, T4A_CUDA_REDUCE_MIN = 4, T4A_CUDA_REDUCE_ABS_SUM = 5,
 } t4a_cuda_reduce_op;
 
 typedef enum {
@@ -331,10 +331,10 @@ Semantics:
   `chunk_len <= PARTIALS_MULTIWARP_MAX_CHUNK` (1024). Otherwise it returns the revision-13
   geometry `block = (plane_width, 1, 1)`, `grid = output_len * splits`.
 - **Pass 2** is `t4a_cuda_reduce` over the partials, with `SUM` when pass 1 was
-  `SUM_SQUARES` and the same op otherwise, and is never split again.
+  `SUM_SQUARES` and `ABS_SUM`, and the same op otherwise, and is never split again.
 - **Pass-1 lane assignment (revision 13).** `W` is the block width (`plane_width`)
   and `len` the chunk length.
-  - **Group walk.** It applies to `SUM`, `SUM_SQUARES`, `MAX` and `MIN` over a
+  - **Group walk.** It applies to `SUM`, `SUM_SQUARES`, `ABS_SUM`, `MAX` and `MIN` over a
     contiguous axis (`stride == 1`) of an `F32`, `F64`, `I32` or `I64` operand,
     when the chunk holds at least `W` groups:
     - The chunk divides into `groups = len / V` groups of `V = 16 / element size`
@@ -379,7 +379,8 @@ Semantics:
     for a given input, layout, plan and build, so results are reproducible. `PROD`
     is never regrouped: a regrouped product can turn an overflow-then-zero into
     `Inf * 0 = NaN`.
-- **Arithmetic.** Integer `SUM`/`PROD` wrap. `SUM_SQUARES` squares each element
+- **Arithmetic.** `ABS_SUM` takes the absolute value of each input before adding
+  using the sum tree (including `-0 → +0` for a singleton). Integer `SUM`/`PROD` wrap. `SUM_SQUARES` squares each element
   through `fma(v, v, 0)` so the square rounds before the addition and cannot be
   contracted into it. Complex `SUM`/`PROD` use the revision-1 element-wise
   complex forms.
@@ -395,7 +396,9 @@ Semantics:
   returned geometry rather than assume `Plane`: launching `Plane` over two
   partials lets lanes seed past the partials allocation.
 
-Supported dtypes: `SUM`/`PROD` F32/F64/I32/I64/C32/C64, `SUM_SQUARES`
+Revision 19 adds `ABS_SUM` (F32/F64) without changing entry signatures or layouts.
+
+Supported dtypes: `SUM`/`PROD` F32/F64/I32/I64/C32/C64, `SUM_SQUARES`/`ABS_SUM`
 F32/F64, `MAX`/`MIN` F32/F64/I32/I64.
 
 ### Revision 4: gather and additive scatter
@@ -1330,7 +1333,7 @@ not reshape the metadata into a device upload to avoid that work.
 The Metal entry set is a second ABI beside the CUDA one, and it is not a
 revision of it: Metal kernels are MSL (`kernel void`, `[[buffer(n)]]`), which is
 not CUDA-source compatible, and `T4A_METAL_ABI_REVISION == 2` is independent of
-`T4A_CUDA_ABI_REVISION == 18`. Header:
+`T4A_CUDA_ABI_REVISION == 19`. Header:
 [`metal/include/t4a/abi.msl`](../../metal/include/t4a/abi.msl). A wrong-vendor
 lookup fails by name, as the vendor-prefix rule requires.
 

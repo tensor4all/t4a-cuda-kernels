@@ -16,7 +16,7 @@
 #endif
 
 #define T4A_CUDA_MAX_RANK 25
-#define T4A_CUDA_ABI_REVISION 18
+#define T4A_CUDA_ABI_REVISION 19
 #define T4A_CUDA_ROW_SHARED_BUDGET (32 * 1024)
 
 static_assert(sizeof(int) == 4, "the C ABI requires 32-bit int");
@@ -63,7 +63,8 @@ typedef enum {
   T4A_CUDA_REDUCE_PROD = 1,
   T4A_CUDA_REDUCE_SUM_SQUARES = 2,
   T4A_CUDA_REDUCE_MAX = 3,
-  T4A_CUDA_REDUCE_MIN = 4
+  T4A_CUDA_REDUCE_MIN = 4,
+  T4A_CUDA_REDUCE_ABS_SUM = 5
 } t4a_cuda_reduce_op;
 
 typedef enum {

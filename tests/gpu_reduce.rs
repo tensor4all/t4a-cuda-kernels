@@ -2310,8 +2310,6 @@ fn reduce_at_lead<T: WalkValue>(
 }
 
 #[test]
-// No A100 is available in the worker slots.
-#[ignore = "A100 verification deferred"]
 fn abs_sum_direct_and_split() {
     let session = Session::new("reduce");
     assert_eq!(

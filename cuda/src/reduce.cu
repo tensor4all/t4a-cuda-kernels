@@ -75,6 +75,22 @@ struct SumSquaresFold {
   }
 };
 
+struct AbsSumFold {
+  static constexpr bool kRegroup = true;
+  template <typename T>
+  __device__ __forceinline__ T operator()(T lhs, T rhs) const {
+    return t4a_cuda_add<T>(lhs, t4a_cuda_fabs(rhs));
+  }
+  template <typename T>
+  __device__ __forceinline__ T combine(T lhs, T rhs) const {
+    return t4a_cuda_add<T>(lhs, rhs);
+  }
+  template <typename T>
+  __device__ __forceinline__ T seed(T value) const {
+    return t4a_cuda_fabs(value);
+  }
+};
+
 struct MaxFold {
   static constexpr bool kRegroup = true;
   template <typename T>
@@ -794,6 +810,11 @@ extern "C" __global__ void t4a_cuda_reduce(void* out, const void* in, int dtype,
       T4A_CUDA_FLOAT_DTYPE_SWITCH(dtype, T4A_BODY)
 #undef T4A_BODY
       break;
+    case T4A_CUDA_REDUCE_ABS_SUM:
+#define T4A_BODY(T) T4A_REDUCE_DISPATCH(AbsSumFold, T)
+      T4A_CUDA_FLOAT_DTYPE_SWITCH(dtype, T4A_BODY)
+#undef T4A_BODY
+      break;
     case T4A_CUDA_REDUCE_MAX:
 #define T4A_BODY(T) T4A_REDUCE_DISPATCH(MaxFold, T)
       T4A_CUDA_ORDERED_DTYPE_SWITCH(dtype, T4A_BODY)
@@ -832,6 +853,11 @@ extern "C" __global__ void t4a_cuda_reduce_partials(void* partials, const void* 
       break;
     case T4A_CUDA_REDUCE_SUM_SQUARES:
 #define T4A_BODY(T) T4A_PARTIALS_DISPATCH(SumSquaresFold, T)
+      T4A_CUDA_FLOAT_DTYPE_SWITCH(dtype, T4A_BODY)
+#undef T4A_BODY
+      break;
+    case T4A_CUDA_REDUCE_ABS_SUM:
+#define T4A_BODY(T) T4A_PARTIALS_DISPATCH(AbsSumFold, T)
       T4A_CUDA_FLOAT_DTYPE_SWITCH(dtype, T4A_BODY)
 #undef T4A_BODY
       break;
@@ -883,6 +909,11 @@ extern "C" __global__ void t4a_cuda_reduce_any(void* out, const void* in, int dt
       T4A_CUDA_FLOAT_DTYPE_SWITCH(dtype, T4A_BODY)
 #undef T4A_BODY
       break;
+    case T4A_CUDA_REDUCE_ABS_SUM:
+#define T4A_BODY(T) T4A_REDUCE_ANY_DISPATCH(AbsSumFold, T)
+      T4A_CUDA_FLOAT_DTYPE_SWITCH(dtype, T4A_BODY)
+#undef T4A_BODY
+      break;
     case T4A_CUDA_REDUCE_MAX:
 #define T4A_BODY(T) T4A_REDUCE_ANY_DISPATCH(MaxFold, T)
       T4A_CUDA_ORDERED_DTYPE_SWITCH(dtype, T4A_BODY)
@@ -920,6 +951,11 @@ extern "C" __global__ void t4a_cuda_reduce_partials_any(
       break;
     case T4A_CUDA_REDUCE_SUM_SQUARES:
 #define T4A_BODY(T) T4A_PARTIALS_ANY_DISPATCH(SumSquaresFold, T)
+      T4A_CUDA_FLOAT_DTYPE_SWITCH(dtype, T4A_BODY)
+#undef T4A_BODY
+      break;
+    case T4A_CUDA_REDUCE_ABS_SUM:
+#define T4A_BODY(T) T4A_PARTIALS_ANY_DISPATCH(AbsSumFold, T)
       T4A_CUDA_FLOAT_DTYPE_SWITCH(dtype, T4A_BODY)
 #undef T4A_BODY
       break;

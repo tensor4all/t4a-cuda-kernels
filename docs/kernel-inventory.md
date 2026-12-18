@@ -2,7 +2,7 @@
 
 Source: `tensor4all/tenferro-rs@14bc1ab933e3c7a9c966e08355670331ab9d993c` (4,947 physical lines across 8 primary kernel/helper files, 213 symbols: 173 entries/macro entries and 40 device helpers).
 
-Every inventory symbol below is mapped to **`ported`** (208) or **`excluded`** (5) against the actual CUDA ABI revision 18 implementation in `cuda/src/`, `cuda/include/t4a/abi.cuh`, `src/lib.rs`, and `src/fusion.rs`. The machine-readable counterpart is [`docs/kernel-inventory.json`](kernel-inventory.json), and `tests/planning.rs` checks the inventory tables against the exported symbols in this crate.
+Every inventory symbol below is mapped to **`ported`** (208) or **`excluded`** (5) against the actual CUDA ABI revision 19 implementation in `cuda/src/`, `cuda/include/t4a/abi.cuh`, `src/lib.rs`, and `src/fusion.rs`. The machine-readable counterpart is [`docs/kernel-inventory.json`](kernel-inventory.json), and `tests/planning.rs` checks the inventory tables against the exported symbols in this crate.
 
 The design and migration decisions are in [the migration design](design/cubecl-kernel-port.md) and [the performance preservation contract](design/cubecl-performance-parity.md). Entries added after the pinned inventory (ABI revisions 9, 11, 15, 16, 18, `cbrng.cuh`, and the Metal MSL source set) are documented in [`README.md`](../README.md) and [`docs/abi/c-kernel-abi.md`](abi/c-kernel-abi.md).
 

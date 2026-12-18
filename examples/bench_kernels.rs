@@ -1285,6 +1285,7 @@ fn bench_reduce_f32(case: &str, in_extents: &[i64], axis: u32, op: ReduceOp, fil
                 ReduceOp::Max => sum.max(value),
                 ReduceOp::Min => sum.min(value),
                 ReduceOp::SumSquares => sum + value * value,
+                ReduceOp::AbsSum => sum + value.abs(),
             };
             magnitude += value.abs();
         }
@@ -1416,6 +1417,7 @@ fn bench_reduce_f64(case: &str, in_extents: &[i64], axis: u32, op: ReduceOp, fil
                 ReduceOp::Max => sum.max(value),
                 ReduceOp::Min => sum.min(value),
                 ReduceOp::SumSquares => sum + value * value,
+                ReduceOp::AbsSum => sum + value.abs(),
             };
             magnitude += value.abs();
         }

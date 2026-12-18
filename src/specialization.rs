@@ -156,7 +156,7 @@ pub struct ParameterRecord {
     pub treatment: &'static str,
 }
 
-/// Complete compiled-vs-runtime parameter classification table for CUDA ABI revision 18
+/// Complete compiled-vs-runtime parameter classification table for CUDA ABI revision 19
 /// and the fused-expression emitter.
 pub const PARAMETER_TABLE: &[ParameterRecord] = &[
     ParameterRecord {

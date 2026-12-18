@@ -1,7 +1,7 @@
 {
   "source_repository": "tensor4all/tenferro-rs",
   "source_commit": "14bc1ab933e3c7a9c966e08355670331ab9d993c",
-  "status": "mapped against CUDA ABI revision 18: 208 ported, 5 excluded across 213 inventory symbols",
+  "status": "mapped against CUDA ABI revision 19: 208 ported, 5 excluded across 213 inventory symbols",
   "files": [
     {
       "path": "crates/tenferro-gpu/src/kernels/elementwise.rs",

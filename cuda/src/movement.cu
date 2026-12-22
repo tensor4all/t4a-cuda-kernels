@@ -207,9 +207,8 @@ __device__ __forceinline__ void strided_to_strided_body_any(
 // into a compact destination at offset zero: dst[b*S + i + j*M] =
 // src[src_offset + b*S + i*N + j], S = M*N. The destination tiles advance
 // along x so neighbouring blocks stream the destination. Extents and offsets
-// stay runtime scalars; the tile configuration is selected by a uniform switch
-// so ptxas sees the baseline's compile-time tile, pitch and vector width and
-// can unroll the lane and row loops.
+// stay runtime scalars. The three hot narrow variants expose constant pitch,
+// lane count and row unroll to ptxas.
 template <int kTile, int kBlockRows, int kPadding, int kVectorWidth, int kRowUnroll,
           typename Index, typename T>
 __device__ __forceinline__ void tiled_transpose_tile(void* dst_ptr,
@@ -261,73 +260,97 @@ __device__ __forceinline__ void tiled_transpose_tile(void* dst_ptr,
   }
 }
 
-// Every configuration accepted by `TransposeConfig::new` (the facade rejects
-// anything else before planning) selects a compiled tile variant. An unknown
-// configuration performs no work, as with an unknown dtype or op tag.
-template <typename Index, typename T>
-__device__ __forceinline__ void tiled_transpose_config(void* dst, const void* src,
-                                                       Index src_offset, Index batch_stride,
-                                                       Index dst_fast_extent,
-                                                       Index src_fast_extent, int tile,
-                                                       int block_rows, int padding,
-                                                       int vector_width) {
-#define T4A_TRANSPOSE_CONFIG(TILE, ROWS, PAD, WIDTH)                                    \
-  case WIDTH:                                                                          \
-    tiled_transpose_tile<TILE, ROWS, PAD, WIDTH, (TILE == 32 ? 4 : 2), Index, T>(       \
-        dst, src, src_offset, batch_stride, dst_fast_extent, src_fast_extent);         \
+__device__ __forceinline__ bool tiled_transpose_config_valid(
+    const t4a_cuda_transpose_config& config) {
+  return (config.tile == 8 || config.tile == 16 || config.tile == 32) &&
+         (config.block_rows == 4 || config.block_rows == 8 || config.block_rows == 16) &&
+         (config.padding == 0 || config.padding == 1) &&
+         (config.vector_width == 1 || config.vector_width == 2 ||
+          config.vector_width == 4);
+}
+
+__device__ __forceinline__ void tiled_transpose_narrow_generic(
+    void* dst_ptr, const void* src_ptr, int dtype, int src_offset, int batch_stride,
+    int dst_fast_extent, int src_fast_extent, t4a_cuda_transpose_config config) {
+  extern __shared__ unsigned char t4a_cuda_transpose_shared[];
+  const int tile = config.tile;
+  const int pitch = tile + config.padding;
+  const int unit_x = static_cast<int>(threadIdx.x);
+  const int unit_y = static_cast<int>(threadIdx.y);
+  const int vector_width = config.vector_width;
+  const int block_rows = config.block_rows;
+  const int tile_dst_fast = static_cast<int>(blockIdx.x) * tile;
+  const int tile_src_fast = static_cast<int>(blockIdx.y) * tile;
+  const int batch_base = static_cast<int>(blockIdx.z) * batch_stride;
+
+#define T4A_NARROW_BODY(T)                                                             \
+  do {                                                                                 \
+    T* shared = reinterpret_cast<T*>(t4a_cuda_transpose_shared);                       \
+    const T* src = static_cast<const T*>(src_ptr);                                     \
+    T* dst = static_cast<T*>(dst_ptr);                                                 \
+    for (int row = unit_y; row < tile; row += block_rows) {                            \
+      const int dst_fast = tile_dst_fast + row;                                        \
+      for (int lane = 0; lane < vector_width; ++lane) {                                \
+        const int local_src_fast = unit_x * vector_width + lane;                       \
+        const int src_fast = tile_src_fast + local_src_fast;                           \
+        if (dst_fast < dst_fast_extent && src_fast < src_fast_extent) {                \
+          const int src_index =                                                        \
+              src_offset + batch_base + dst_fast * src_fast_extent + src_fast;         \
+          shared[row * pitch + local_src_fast] = src[src_index];                       \
+        }                                                                              \
+      }                                                                                \
+    }                                                                                  \
+    __syncthreads();                                                                   \
+    for (int row = unit_y; row < tile; row += block_rows) {                            \
+      const int src_fast = tile_src_fast + row;                                        \
+      for (int lane = 0; lane < vector_width; ++lane) {                                \
+        const int local_dst_fast = unit_x * vector_width + lane;                       \
+        const int dst_fast = tile_dst_fast + local_dst_fast;                           \
+        if (dst_fast < dst_fast_extent && src_fast < src_fast_extent) {                \
+          const int dst_index = batch_base + dst_fast + src_fast * dst_fast_extent;    \
+          dst[dst_index] = shared[local_dst_fast * pitch + row];                       \
+        }                                                                              \
+      }                                                                                \
+    }                                                                                  \
+  } while (0)
+  T4A_CUDA_DTYPE_SWITCH(dtype, T4A_NARROW_BODY)
+#undef T4A_NARROW_BODY
+}
+
+// Hybrid3 keeps compile-time loop bounds for the three hot configurations.
+// All other valid narrow launches share one runtime tile loop per dtype.
+__device__ __forceinline__ void tiled_transpose_narrow(
+    void* dst, const void* src, int dtype, int src_offset, int batch_stride,
+    int dst_fast_extent, int src_fast_extent, t4a_cuda_transpose_config config) {
+  if (config.tile == 16 && config.block_rows == 8 && config.padding == 1 &&
+      config.vector_width == 1) {
+#define T4A_BODY(T)                                                                    \
+    tiled_transpose_tile<16, 8, 1, 1, 2, int, T>(                                       \
+        dst, src, src_offset, batch_stride, dst_fast_extent, src_fast_extent)
+    T4A_CUDA_DTYPE_SWITCH(dtype, T4A_BODY)
+#undef T4A_BODY
     return;
-// Each nested switch returns on every path (its `default` arm included), so no
-// configuration falls through to a neighbouring body.
-#define T4A_TRANSPOSE_WIDTHS(TILE, ROWS, PAD)   \
-  switch (vector_width) {                       \
-    T4A_TRANSPOSE_CONFIG(TILE, ROWS, PAD, 1)    \
-    T4A_TRANSPOSE_CONFIG(TILE, ROWS, PAD, 2)    \
-    T4A_TRANSPOSE_CONFIG(TILE, ROWS, PAD, 4)    \
-    default:                                    \
-      return;                                   \
   }
-#define T4A_TRANSPOSE_PADDING(TILE, ROWS)   \
-  switch (padding) {                        \
-    case 0:                                 \
-      T4A_TRANSPOSE_WIDTHS(TILE, ROWS, 0)   \
-      return;                               \
-    case 1:                                 \
-      T4A_TRANSPOSE_WIDTHS(TILE, ROWS, 1)   \
-      return;                               \
-    default:                                \
-      return;                               \
+  if (config.tile == 32 && config.block_rows == 8 && config.padding == 1 &&
+      config.vector_width == 1) {
+#define T4A_BODY(T)                                                                    \
+    tiled_transpose_tile<32, 8, 1, 1, 4, int, T>(                                       \
+        dst, src, src_offset, batch_stride, dst_fast_extent, src_fast_extent)
+    T4A_CUDA_DTYPE_SWITCH(dtype, T4A_BODY)
+#undef T4A_BODY
+    return;
   }
-#define T4A_TRANSPOSE_ROWS(TILE)       \
-  switch (block_rows) {                \
-    case 4:                            \
-      T4A_TRANSPOSE_PADDING(TILE, 4)   \
-      return;                          \
-    case 8:                            \
-      T4A_TRANSPOSE_PADDING(TILE, 8)   \
-      return;                          \
-    case 16:                           \
-      T4A_TRANSPOSE_PADDING(TILE, 16)  \
-      return;                          \
-    default:                           \
-      return;                          \
+  if (config.tile == 16 && config.block_rows == 8 && config.padding == 1 &&
+      config.vector_width == 2) {
+#define T4A_BODY(T)                                                                    \
+    tiled_transpose_tile<16, 8, 1, 2, 2, int, T>(                                       \
+        dst, src, src_offset, batch_stride, dst_fast_extent, src_fast_extent)
+    T4A_CUDA_DTYPE_SWITCH(dtype, T4A_BODY)
+#undef T4A_BODY
+    return;
   }
-  switch (tile) {
-    case 8:
-      T4A_TRANSPOSE_ROWS(8)
-      return;
-    case 16:
-      T4A_TRANSPOSE_ROWS(16)
-      return;
-    case 32:
-      T4A_TRANSPOSE_ROWS(32)
-      return;
-    default:
-      return;
-  }
-#undef T4A_TRANSPOSE_ROWS
-#undef T4A_TRANSPOSE_PADDING
-#undef T4A_TRANSPOSE_WIDTHS
-#undef T4A_TRANSPOSE_CONFIG
+  tiled_transpose_narrow_generic(dst, src, dtype, src_offset, batch_stride,
+                                 dst_fast_extent, src_fast_extent, config);
 }
 
 // Wide (64-bit) fallback for a source/destination span above 2^31 elements. It
@@ -556,7 +579,8 @@ extern "C" __global__ void t4a_cuda_strided_to_strided(void* dst, const void* sr
 #undef T4A_BODY
 }
 
-// The single ABI symbol serves every tile configuration and dtype. Cap the
+// Validate once for both Hybrid3 and the generic wide path. Invalid launches
+// exit uniformly before any row loop or shared-memory barrier. Cap the
 // register file at the 32-register occupancy point for the largest legal block
 // (32x16 = 512 threads): without this cap ptxas spends 40 registers, which costs
 // the default 16x8 tile 8-12 % of bandwidth on the A100. The executed narrow
@@ -565,13 +589,16 @@ extern "C" __global__ void t4a_cuda_strided_to_strided(void* dst, const void* sr
 extern "C" __global__ void __launch_bounds__(512, 4) t4a_cuda_tiled_transpose(
     void* dst, const void* src, int dtype, long long src_offset, long long batch_stride,
     long long dst_fast_extent, long long src_fast_extent, t4a_cuda_transpose_config config) {
+  if (!tiled_transpose_config_valid(config)) {
+    return;
+  }
   // The narrow body declares every one of its `Index` values as a signed 32-bit
   // int, so each argument that is narrowed must itself fit that range, not only
   // the last reachable address: an extent of 2^31 with the other extent one has a
   // last index of 2^31-1 while its own value is out of range, and the casts below
   // would then produce a negative bound and skip every store.
   //
-  // All four arguments are non-negative here, so OR-ing them yields their maximum
+  // All four arguments are non-negative here, so OR-ing them combines their set bits
   // and one comparison bounds the whole set; it also runs before the span products
   // so a hostile argument cannot overflow them. With
   // `batch_stride == dst_fast_extent * src_fast_extent` (the facade proves it),
@@ -589,14 +616,9 @@ extern "C" __global__ void __launch_bounds__(512, 4) t4a_cuda_tiled_transpose(
     narrow = last_index <= 0x7fffffffLL && src_offset + last_index <= 0x7fffffffLL;
   }
   if (narrow) {
-#define T4A_BODY(T)                                                                      \
-    tiled_transpose_config<int, T>(dst, src, static_cast<int>(src_offset),               \
-                                   static_cast<int>(batch_stride),                       \
-                                   static_cast<int>(dst_fast_extent),                    \
-                                   static_cast<int>(src_fast_extent), config.tile,        \
-                                   config.block_rows, config.padding, config.vector_width)
-    T4A_CUDA_DTYPE_SWITCH(dtype, T4A_BODY)
-#undef T4A_BODY
+    tiled_transpose_narrow(dst, src, dtype, static_cast<int>(src_offset),
+                           static_cast<int>(batch_stride), static_cast<int>(dst_fast_extent),
+                           static_cast<int>(src_fast_extent), config);
   } else {
     tiled_transpose_wide(dst, src, dtype, src_offset, batch_stride, dst_fast_extent,
                          src_fast_extent, config);

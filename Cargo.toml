@@ -206,3 +206,8 @@ required-features = ["gpu-tests"]
 [[example]]
 name = "standalone_consumer"
 path = "examples/standalone_consumer.rs"
+
+[[example]]
+name = "bench_tiled_transpose_70"
+path = "examples/bench_tiled_transpose_70.rs"
+required-features = ["gpu-tests"]

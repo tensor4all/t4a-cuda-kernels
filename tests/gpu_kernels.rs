@@ -446,6 +446,197 @@ fn tiled_transpose_matches_the_coordinate_map() {
     }
 }
 
+fn check_transpose_bits(
+    session: &Session,
+    dtype: DType,
+    config: TransposeConfig,
+    (m, n, batches, offset): (usize, usize, usize, usize),
+) {
+    let size = dtype.size();
+    let stride = m * n;
+    let total = stride * batches;
+    // Unique 32-bit words for wider types. Keep every byte-sized Bool
+    // distinct from the destination sentinel so missing stores are visible.
+    let len = (offset + total) * size;
+    let mut bytes: Vec<u8> = (0..len.div_ceil(4))
+        .flat_map(|i| (i as u32).wrapping_mul(0x9e37_79b9).to_ne_bytes())
+        .take(len)
+        .collect();
+    let input = &mut bytes[offset * size..];
+    match dtype {
+        DType::F32 | DType::C32 => input[..12].copy_from_slice(as_bytes(&[
+            -0.0f32,
+            f32::INFINITY,
+            f32::from_bits(0x7fc0_1234),
+        ])),
+        DType::F64 | DType::C64 => input[..24].copy_from_slice(as_bytes(&[
+            -0.0f64,
+            f64::NEG_INFINITY,
+            f64::from_bits(0x7ff8_0000_0000_1234),
+        ])),
+        DType::Bool => input
+            .iter_mut()
+            .filter(|v| **v == SENTINEL)
+            .for_each(|v| *v = 0),
+        _ => {}
+    }
+    let mut expected = vec![SENTINEL; total * size + 64];
+    for b in 0..batches {
+        for i in 0..m {
+            for j in 0..n {
+                let from = (b * stride + i * n + j) * size;
+                let to = (b * stride + j * m + i) * size;
+                expected[to..to + size].copy_from_slice(&input[from..from + size]);
+            }
+        }
+    }
+    let src = written(session, &bytes);
+    let dst = sentinel(session, expected.len());
+    let plan = plan_tiled_transpose(
+        dtype,
+        config,
+        offset as i64,
+        stride as i64,
+        m as i64,
+        n as i64,
+        batches as i64,
+        (offset + total) as i64,
+        total as i64,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.grid,
+        [
+            (m as u32).div_ceil(config.tile()),
+            (n as u32).div_ceil(config.tile()),
+            batches as u32
+        ]
+    );
+    let mut slots = [
+        Slot::ptr(&dst),
+        Slot::ptr(&src),
+        Slot::i32(dtype.tag()),
+        Slot::i64(offset as i64),
+        Slot::i64(stride as i64),
+        Slot::i64(m as i64),
+        Slot::i64(n as i64),
+        Slot::config(&config.into()),
+    ];
+    let before = launches();
+    launch(
+        session.function("t4a_cuda_tiled_transpose"),
+        &plan,
+        session.stream(),
+        &mut slots,
+    );
+    assert_eq!(launches() - before, 1);
+    let got = read_bytes(session, &dst);
+    if let Some(k) = got.iter().zip(&expected).position(|(a, b)| a != b) {
+        panic!(
+            "{dtype:?} {config:?} {m}x{n} byte {k}: got {}, expected {}",
+            got[k], expected[k]
+        );
+    }
+}
+
+#[test]
+fn tiled_transpose_covers_all_54_configs_and_element_widths() {
+    let session = Session::new("movement");
+    for tile in [8, 16, 32] {
+        for rows in [4, 8, 16] {
+            for padding in [0, 1] {
+                for width in [1, 2, 4] {
+                    let config = TransposeConfig::new(tile, rows, padding, width).unwrap();
+                    for dtype in [DType::Bool, DType::F32, DType::F64, DType::C64] {
+                        check_transpose_bits(&session, dtype, config, (33, 17, 3, 5));
+                    }
+                }
+            }
+        }
+    }
+    for (t, r, p, v) in [
+        (16, 8, 1, 1),
+        (32, 8, 1, 1),
+        (16, 8, 1, 2),
+        (32, 8, 1, 2),
+        (32, 8, 1, 4),
+        (8, 4, 0, 1),
+        (16, 4, 0, 2),
+    ] {
+        let config = TransposeConfig::new(t, r, p, v).unwrap();
+        for dtype in DType::ALL {
+            check_transpose_bits(&session, dtype, config, (65, 37, 2, 7));
+        }
+    }
+}
+
+#[test]
+fn tiled_transpose_rejects_invalid_configs_on_narrow_and_wide_paths() {
+    let session = Session::new("movement");
+    let function = session.function("t4a_cuda_tiled_transpose");
+    for dtype in [DType::F32, DType::C64] {
+        let bytes = 33 * 17 * 2 * dtype.size();
+        let src = written(&session, &vec![0x35; bytes]);
+        let dst = sentinel(&session, bytes);
+        for (tile, block_rows, padding, vector_width) in [
+            (16, 0, 1, 1),
+            (16, 3, 1, 1),
+            (16, -4, 1, 1),
+            (0, 8, 1, 1),
+            (12, 8, 1, 1),
+            (-8, 8, 1, 1),
+            (16, 8, 2, 1),
+            (16, 8, -1, 1),
+            (16, 8, 1, 0),
+            (16, 8, 1, 3),
+            (16, 8, 1, 8),
+        ] {
+            let config = CTransposeConfig {
+                tile,
+                block_rows,
+                padding,
+                vector_width,
+            };
+            for (m, n, batches) in [(33, 17, 2), (1i64 << 31, 1, 1)] {
+                // Use a valid physical launch with raw invalid ABI arguments.
+                // A single block suffices for the wide guard with small buffers.
+                let mut plan = plan_tiled_transpose(
+                    dtype,
+                    TransposeConfig::DEFAULT,
+                    0,
+                    m * n,
+                    m,
+                    n,
+                    batches,
+                    m * n * batches,
+                    m * n * batches,
+                )
+                .unwrap();
+                if batches == 1 {
+                    plan.grid = [1, 1, 1];
+                }
+                let mut slots = [
+                    Slot::ptr(&dst),
+                    Slot::ptr(&src),
+                    Slot::i32(dtype.tag()),
+                    Slot::i64(0),
+                    Slot::i64(m * n),
+                    Slot::i64(m),
+                    Slot::i64(n),
+                    Slot::config(&config),
+                ];
+                let before = launches();
+                launch(function, &plan, session.stream(), &mut slots);
+                assert_eq!(launches() - before, 1);
+                assert!(
+                    read_bytes(&session, &dst).iter().all(|&b| b == SENTINEL),
+                    "{dtype:?} {config:?} M={m}"
+                );
+            }
+        }
+    }
+}
+
 /// The narrow transpose body narrows every launch argument to a signed 32-bit
 /// index, so a shape whose extent or span reaches `INT32_MAX` must take the 64-bit
 /// body instead of truncating a bound. `DType::Bool` is one byte, so the boundary

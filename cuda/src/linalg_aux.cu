@@ -24,35 +24,76 @@
 
 namespace {
 
-// Phase of a QR diagonal: `-1` for a negative real diagonal and `+1` otherwise, so a
-// NaN diagonal yields `+1` because the comparison is false. Complex dtypes take the
-// unit direction, with `1` for a zero magnitude.
-__device__ __forceinline__ float positive_phase(float diagonal) {
-  return diagonal < 0.0f ? -1.0f : 1.0f;
+// Match tlinalg's ScalarEntity::positive_gauge (tlinalg-rs#170).
+template <typename F>
+__device__ __forceinline__ F positive_phase(F diagonal) {
+  return diagonal < F(0) ? F(-1) : F(1);
 }
 
-__device__ __forceinline__ double positive_phase(double diagonal) {
-  return diagonal < 0.0 ? -1.0 : 1.0;
+template <typename C>
+__device__ __forceinline__ C complex_positive_phase(C diagonal) {
+  using F = decltype(diagonal.re);
+  if (diagonal.im == F(0)) {
+    return {positive_phase(diagonal.re), F(0)};
+  }
+  if (!isfinite(diagonal.re) || !isfinite(diagonal.im)) {
+    return {F(1), F(0)};
+  }
+  F magnitude = t4a_cuda_abs_complex(diagonal);
+  if (!isfinite(magnitude)) {
+    diagonal.re *= F(0.5);
+    diagonal.im *= F(0.5);
+    magnitude = t4a_cuda_abs_complex(diagonal);
+  }
+  // Keep the rounded norm even when it is subnormal.
+  return {diagonal.re == F(0) ? F(0) : diagonal.re / magnitude,
+          diagonal.im / magnitude};
 }
 
 __device__ __forceinline__ t4a_cuda_c32 positive_phase(t4a_cuda_c32 diagonal) {
-  const float magnitude = hypotf(diagonal.re, diagonal.im);
-  if (magnitude == 0.0f) {
-    t4a_cuda_c32 one = {1.0f, 0.0f};
-    return one;
-  }
-  t4a_cuda_c32 phase = {diagonal.re / magnitude, diagonal.im / magnitude};
-  return phase;
+  return complex_positive_phase(diagonal);
 }
 
 __device__ __forceinline__ t4a_cuda_c64 positive_phase(t4a_cuda_c64 diagonal) {
-  const double magnitude = hypot(diagonal.re, diagonal.im);
-  if (magnitude == 0.0) {
-    t4a_cuda_c64 one = {1.0, 0.0};
-    return one;
+  return complex_positive_phase(diagonal);
+}
+
+template <typename F>
+__device__ __forceinline__ F positive_diagonal(F value) {
+  return value == F(0) ? F(0) : (value < F(0) ? -value : value);
+}
+
+template <typename C>
+__device__ __forceinline__ C complex_positive_diagonal(C value) {
+  using F = decltype(value.re);
+  if (value.im == F(0)) {
+    return {positive_diagonal(value.re), F(0)};
   }
-  t4a_cuda_c64 phase = {diagonal.re / magnitude, diagonal.im / magnitude};
-  return phase;
+  if (!isfinite(value.re) || !isfinite(value.im)) {
+    return value;
+  }
+  return {t4a_cuda_abs_complex(value), F(0)};
+}
+
+__device__ __forceinline__ t4a_cuda_c32 positive_diagonal(t4a_cuda_c32 value) {
+  return complex_positive_diagonal(value);
+}
+
+__device__ __forceinline__ t4a_cuda_c64 positive_diagonal(t4a_cuda_c64 value) {
+  return complex_positive_diagonal(value);
+}
+
+template <typename T>
+__device__ __forceinline__ bool identity_phase(T phase) {
+  return phase == T(1);
+}
+
+__device__ __forceinline__ bool identity_phase(t4a_cuda_c32 phase) {
+  return phase.re == 1.0f && phase.im == 0.0f;
+}
+
+__device__ __forceinline__ bool identity_phase(t4a_cuda_c64 phase) {
+  return phase.re == 1.0 && phase.im == 0.0;
 }
 
 // Batch linear index over axes 2.. of `layout` for logical position `flat`,
@@ -263,7 +304,10 @@ __device__ __forceinline__ void qr_apply_phase_body(void* q, void* r, const void
         phase_index += coordinate * phase_layout.strides[axis - 1];
       }
       T* q_ptr = static_cast<T*>(q);
-      q_ptr[q_index] = t4a_cuda_mul<T>(q_ptr[q_index], static_cast<const T*>(phase)[phase_index]);
+      const T factor = static_cast<const T*>(phase)[phase_index];
+      if (!identity_phase(factor)) {
+        q_ptr[q_index] = t4a_cuda_mul<T>(q_ptr[q_index], factor);
+      }
     }
   }
   if (flat < r_count) {
@@ -277,9 +321,15 @@ __device__ __forceinline__ void qr_apply_phase_body(void* q, void* r, const void
       remaining /= extent;
       phase_index += coordinate * phase_layout.strides[axis - 1];
     }
-    T* r_ptr = static_cast<T*>(r);
-    r_ptr[r_index] = t4a_cuda_mul<T>(r_ptr[r_index],
-                                    t4a_cuda_conj<T>(static_cast<const T*>(phase)[phase_index]));
+    T& value = static_cast<T*>(r)[r_index];
+    if (index == (flat / r_layout.extents[0]) % r_layout.extents[1]) {
+      value = positive_diagonal(value);
+    } else {
+      const T factor = static_cast<const T*>(phase)[phase_index];
+      if (!identity_phase(factor)) {
+        value = t4a_cuda_mul<T>(value, t4a_cuda_conj<T>(factor));
+      }
+    }
   }
 }
 
@@ -745,7 +795,10 @@ __device__ __forceinline__ void qr_apply_phase_body_any(void* q, void* r, const 
         phase_index += coordinate * phase_layout.strides[axis - 1];
       }
       T* q_ptr = static_cast<T*>(q);
-      q_ptr[q_index] = t4a_cuda_mul<T>(q_ptr[q_index], static_cast<const T*>(phase)[phase_index]);
+      const T factor = static_cast<const T*>(phase)[phase_index];
+      if (!identity_phase(factor)) {
+        q_ptr[q_index] = t4a_cuda_mul<T>(q_ptr[q_index], factor);
+      }
     }
   }
   if (flat < r_count) {
@@ -760,9 +813,15 @@ __device__ __forceinline__ void qr_apply_phase_body_any(void* q, void* r, const 
       remaining /= extent;
       phase_index += coordinate * phase_layout.strides[axis - 1];
     }
-    T* r_ptr = static_cast<T*>(r);
-    r_ptr[r_index] = t4a_cuda_mul<T>(r_ptr[r_index],
-                                    t4a_cuda_conj<T>(static_cast<const T*>(phase)[phase_index]));
+    T& value = static_cast<T*>(r)[r_index];
+    if (index == (flat / r_layout.extents[0]) % r_layout.extents[1]) {
+      value = positive_diagonal(value);
+    } else {
+      const T factor = static_cast<const T*>(phase)[phase_index];
+      if (!identity_phase(factor)) {
+        value = t4a_cuda_mul<T>(value, t4a_cuda_conj<T>(factor));
+      }
+    }
   }
 }
 

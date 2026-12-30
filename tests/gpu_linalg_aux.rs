@@ -448,6 +448,19 @@ fn qr_phase_bytes(
     r_layout: &Layout,
     r: &Buf,
 ) -> Vec<u8> {
+    read_bytes(
+        session,
+        &qr_phase_buffer(session, dtype, phase_layout, r_layout, r),
+    )
+}
+
+fn qr_phase_buffer(
+    session: &Session,
+    dtype: DType,
+    phase_layout: &Layout,
+    r_layout: &Layout,
+    r: &Buf,
+) -> Buf {
     let (phase, phase_len) = destination(session, phase_layout, dtype);
     let r_len = span(r_layout) as i64;
     let plan = plan_qr_phase(dtype, phase_layout, phase_len, r_layout, r_len).unwrap();
@@ -459,7 +472,7 @@ fn qr_phase_bytes(
         Slot::layout(&CLayout::new(r_layout)),
     ];
     run(session, "t4a_cuda_qr_phase", &plan, &mut slots);
-    read_bytes(session, &phase)
+    phase
 }
 
 /// In place: returns the whole `q` and `r` buffers, guard included.
@@ -1210,10 +1223,125 @@ fn identity_shifted_places_the_shifted_diagonal_and_zero_complement_columns() {
 
 // --- 5. qr_phase ------------------------------------------------------------
 
+#[test]
+fn qr_positive_gauge_matches_tlinalg_edge_cases() {
+    let session = Session::new("linalg_aux");
+    let q_layout = Layout::compact(&[1, 1]).unwrap();
+    let r_layout = Layout::compact(&[1, 2]).unwrap();
+    let phase_layout = Layout::compact(&[1]).unwrap();
+    macro_rules! gauge {
+        ($dtype:expr, $one:expr, $diag:expr, $two:expr, $scalar:ty) => {{
+            let q = guarded_operand::<$scalar>(&session, &q_layout, &[$one]);
+            let r = guarded_operand::<$scalar>(&session, &r_layout, &[$diag, $two]);
+            let phase = qr_phase_buffer(&session, $dtype, &phase_layout, &r_layout, &r);
+            let (q, r) = qr_apply_phase_bytes(
+                &session,
+                $dtype,
+                &q_layout,
+                &q,
+                &r_layout,
+                &r,
+                &phase_layout,
+                &phase,
+                0,
+            );
+            let q = pick_untouched::<$scalar>(&q, &q_layout, "Q");
+            let r = pick_untouched::<$scalar>(&r, &r_layout, "R");
+            (q[0], r[0], r[1])
+        }};
+    }
+    macro_rules! real_cases {
+        ($dtype:expr, $f:ident) => {
+            for (input, phase, diagonal) in [
+                (-0.0, 1.0, 0.0),
+                ($f::INFINITY, 1.0, $f::INFINITY),
+                ($f::NEG_INFINITY, -1.0, $f::INFINITY),
+                ($f::NAN, 1.0, $f::NAN),
+            ] {
+                let (q, d, tail) = gauge!($dtype, 1.0, input, 2.0, $f);
+                assert_eq!((q, tail), (phase, 2.0 * phase));
+                if diagonal.is_nan() {
+                    assert!(d.is_nan());
+                } else {
+                    assert_eq!(d.to_bits(), diagonal.to_bits());
+                }
+            }
+        };
+    }
+    macro_rules! complex_cases {
+        ($dtype:expr, $c:ident, $f:ident, $close:ident) => {{
+            let c = |re: $f, im: $f| $c { re, im };
+            let one = c(1.0, 0.0);
+            let two = c(2.0, 0.0);
+            let norm = (1.0 as $f).hypot(3.0);
+            let h = (0.5 as $f).sqrt();
+            let tiny = $f::from_bits(1);
+            let inf = $f::INFINITY;
+            // The issue's subnormal row describes the old CUDA result as well:
+            // tlinalg writes the rounded norm (tiny), not the product (2*tiny).
+            for (input, phase, diag, tail) in [
+                (c(-0.0, -0.0), one, c(0.0, 0.0), two),
+                (
+                    c(1.0, 3.0),
+                    c(1.0 / norm, 3.0 / norm),
+                    c(norm, 0.0),
+                    c(2.0 / norm, -6.0 / norm),
+                ),
+                (
+                    c($f::MAX, $f::MAX),
+                    c(h, h),
+                    c(inf, 0.0),
+                    c(2.0 * h, -2.0 * h),
+                ),
+                (c(inf, 0.0), one, c(inf, 0.0), two),
+                (c(-inf, 0.0), c(-1.0, 0.0), c(inf, 0.0), c(-2.0, 0.0)),
+                (c(inf, 1.0), one, c(inf, 1.0), two),
+                (c(1.0, $f::NAN), one, c(1.0, $f::NAN), two),
+                (c(tiny, tiny), c(1.0, 1.0), c(tiny, 0.0), c(2.0, -2.0)),
+            ] {
+                let (q, d, r) = gauge!($dtype, one, input, two, $c);
+                let tol = 8.0 * $f::EPSILON;
+                for (actual, expected) in [
+                    (q.re, phase.re),
+                    (q.im, phase.im),
+                    (r.re, tail.re),
+                    (r.im, tail.im),
+                ] {
+                    assert!(
+                        $close(actual, expected, tol),
+                        "{input:?}: {actual} != {expected}"
+                    );
+                }
+                if input.re == 1.0 && input.im == 3.0 {
+                    assert!($close(d.re, diag.re, tol));
+                } else {
+                    assert_eq!(d.re.to_bits(), diag.re.to_bits(), "{input:?}");
+                }
+                if diag.im.is_nan() {
+                    assert!(d.im.is_nan());
+                } else {
+                    assert_eq!(d.im.to_bits(), diag.im.to_bits(), "{input:?}");
+                }
+            }
+        }};
+    }
+    real_cases!(DType::F32, f32);
+    real_cases!(DType::F64, f64);
+    complex_cases!(DType::C32, C32, f32, close32);
+    complex_cases!(DType::C64, C64, f64, close64);
+}
+
 fn phase32(diagonal: C32) -> C32 {
     let magnitude = diagonal.re.hypot(diagonal.im);
-    if magnitude == 0.0 {
-        C32 { re: 1.0, im: 0.0 }
+    if diagonal.im == 0.0 || !diagonal.re.is_finite() || !diagonal.im.is_finite() {
+        C32 {
+            re: if diagonal.im == 0.0 && diagonal.re < 0.0 {
+                -1.0
+            } else {
+                1.0
+            },
+            im: 0.0,
+        }
     } else {
         C32 {
             re: diagonal.re / magnitude,
@@ -1224,8 +1352,15 @@ fn phase32(diagonal: C32) -> C32 {
 
 fn phase64(diagonal: C64) -> C64 {
     let magnitude = diagonal.re.hypot(diagonal.im);
-    if magnitude == 0.0 {
-        C64 { re: 1.0, im: 0.0 }
+    if diagonal.im == 0.0 || !diagonal.re.is_finite() || !diagonal.im.is_finite() {
+        C64 {
+            re: if diagonal.im == 0.0 && diagonal.re < 0.0 {
+                -1.0
+            } else {
+                1.0
+            },
+            im: 0.0,
+        }
     } else {
         C64 {
             re: diagonal.re / magnitude,
@@ -1295,12 +1430,18 @@ fn assert_applied64(
     actual: &[C64],
     expected: &[C64],
     phase: impl Fn(usize) -> Option<C64>,
+    diagonal: impl Fn(usize) -> bool,
     what: &str,
 ) {
     assert_eq!(actual.len(), expected.len(), "{what}: length");
     for (index, (got, want)) in actual.iter().zip(expected).enumerate() {
-        let bitwise = phase(index).is_none_or(exact64);
-        if bitwise {
+        // Device hypot can round differently from host hypot.
+        if diagonal(index) {
+            assert!(
+                close64(got.re, want.re, 8.0 * f64::EPSILON) && got.im.to_bits() == 0,
+                "{what}[{index}]: observed {got:?}, expected {want:?}"
+            );
+        } else if phase(index).is_none_or(exact64) {
             assert_eq!(
                 as_bytes(std::slice::from_ref(got)),
                 as_bytes(std::slice::from_ref(want)),
@@ -1319,12 +1460,18 @@ fn assert_applied32(
     actual: &[C32],
     expected: &[C32],
     phase: impl Fn(usize) -> Option<C32>,
+    diagonal: impl Fn(usize) -> bool,
     what: &str,
 ) {
     assert_eq!(actual.len(), expected.len(), "{what}: length");
     for (index, (got, want)) in actual.iter().zip(expected).enumerate() {
-        let bitwise = phase(index).is_none_or(exact32);
-        if bitwise {
+        // Device hypot can round differently from host hypot.
+        if diagonal(index) {
+            assert!(
+                close32(got.re, want.re, 8.0 * f32::EPSILON) && got.im.to_bits() == 0,
+                "{what}[{index}]: observed {got:?}, expected {want:?}"
+            );
+        } else if phase(index).is_none_or(exact32) {
             assert_eq!(
                 as_bytes(std::slice::from_ref(got)),
                 as_bytes(std::slice::from_ref(want)),
@@ -1551,7 +1698,13 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
         })
         .collect();
     let r_expected: Vec<f64> = (0..24)
-        .map(|flat| r_values[flat] * phase_values[(flat % 3) + 3 * (flat / 12)])
+        .map(|flat| {
+            if flat % 3 == (flat / 3) % 4 {
+                r_values[flat].abs()
+            } else {
+                r_values[flat] * phase_values[(flat % 3) + 3 * (flat / 12)]
+            }
+        })
         .collect();
     let q = guarded_operand(&session, &q_layout, &q_values);
     let r = guarded_operand(&session, &r_layout, &r_values);
@@ -1592,7 +1745,13 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
         })
         .collect();
     let r_expected: Vec<f32> = (0..800)
-        .map(|flat| r_values[flat] * phase_values[flat % 20])
+        .map(|flat| {
+            if flat % 20 == flat / 20 {
+                r_values[flat].abs()
+            } else {
+                r_values[flat] * phase_values[flat % 20]
+            }
+        })
         .collect();
     let q = guarded_operand(&session, &q_layout, &q_values);
     let r = guarded_operand(&session, &r_layout, &r_values);
@@ -1652,7 +1811,15 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
     let r_expected: Vec<C64> = (0..24)
         .map(|flat| {
             let (row, batch) = (flat % 3, flat / 12);
-            cmul64(r_values[flat], conj64(phase_values[row + 3 * batch]))
+            let v = r_values[flat];
+            if row == (flat / 3) % 4 {
+                C64 {
+                    re: v.re.hypot(v.im),
+                    im: 0.0,
+                }
+            } else {
+                cmul64(v, conj64(phase_values[row + 3 * batch]))
+            }
         })
         .collect();
     let q = guarded_operand(&session, &q_layout, &q_values);
@@ -1678,6 +1845,7 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
             let index = 2 + column;
             (index < 3).then(|| phase_values[index + 3 * (flat / 20)])
         },
+        |_| false,
         "apply_phase c64 q",
     );
     let r_got = pick_untouched::<C64>(&r_bytes, &r_layout, "apply_phase c64 r");
@@ -1685,6 +1853,7 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
         &r_got,
         &r_expected,
         |flat| Some(phase_values[(flat % 3) + 3 * (flat / 12)]),
+        |flat| flat % 3 == (flat / 3) % 4,
         "apply_phase c64 r",
     );
 
@@ -1722,7 +1891,17 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
         })
         .collect();
     let r_expected: Vec<C32> = (0..9)
-        .map(|flat| cmul32(r_values[flat], conj32(phase_values[flat % 3])))
+        .map(|flat| {
+            let v = r_values[flat];
+            if flat % 3 == flat / 3 {
+                C32 {
+                    re: v.re.hypot(v.im),
+                    im: 0.0,
+                }
+            } else {
+                cmul32(v, conj32(phase_values[flat % 3]))
+            }
+        })
         .collect();
     let q = guarded_operand(&session, &q_layout, &q_values);
     let r = guarded_operand(&session, &r_layout, &r_values);
@@ -1746,6 +1925,7 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
             let index = 1 + flat / 3;
             (index < 3).then(|| phase_values[index])
         },
+        |_| false,
         "apply_phase c32 q",
     );
     let r_got = pick_untouched::<C32>(&r_bytes, &r_layout, "apply_phase c32 r");
@@ -1753,6 +1933,7 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
         &r_got,
         &r_expected,
         |flat| Some(phase_values[flat % 3]),
+        |flat| flat % 3 == flat / 3,
         "apply_phase c32 r",
     );
 
@@ -1810,7 +1991,17 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
         })
         .collect();
     let r_expected: Vec<C64> = (0..12)
-        .map(|flat| cmul64(r_values[flat], conj64(phase_values[flat % 3])))
+        .map(|flat| {
+            let v = r_values[flat];
+            if flat % 3 == flat / 3 {
+                C64 {
+                    re: v.re.hypot(v.im),
+                    im: 0.0,
+                }
+            } else {
+                cmul64(v, conj64(phase_values[flat % 3]))
+            }
+        })
         .collect();
     let q = guarded_operand(&session, &q_layout, &q_values);
     let r = guarded_operand(&session, &r_layout, &r_values);
@@ -1831,6 +2022,7 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
         &q_got,
         &q_expected,
         |flat| phase_values.get(4 + flat / 3).copied(),
+        |_| false,
         "apply_phase c64 signed zero q",
     );
     let r_got = pick_untouched::<C64>(&r_bytes, &r_layout, "apply_phase c64 signed zero r");
@@ -1838,6 +2030,7 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
         &r_got,
         &r_expected,
         |flat| Some(phase_values[flat % 3]),
+        |flat| flat % 3 == flat / 3,
         "apply_phase c64 signed zero r",
     );
 }
@@ -2667,7 +2860,13 @@ fn a_zero_extent_operand_is_skipped_beside_a_nonempty_sibling() {
     let phase_values: Vec<f64> = vec![-1.0, 1.0, 1.0, -1.0, -1.0, -1.0];
     let r_values: Vec<f64> = (0..24).map(|index| 3.0 - index as f64).collect();
     let r_expected: Vec<f64> = (0..24)
-        .map(|flat| r_values[flat] * phase_values[(flat % 3) + 3 * (flat / 12)])
+        .map(|flat| {
+            if flat % 3 == (flat / 3) % 4 {
+                r_values[flat].abs()
+            } else {
+                r_values[flat] * phase_values[(flat % 3) + 3 * (flat / 12)]
+            }
+        })
         .collect();
     let q = sentinel(&session, EMPTY_ALLOC * 8 + GUARD);
     let r = guarded_operand(&session, &r_layout, &r_values);

@@ -143,13 +143,14 @@ domain is stated per entry. `len == 0` plans no launch.
 `qr_phase` writes one entry per phase position: `phase[i, batch] = positive_phase(R[i, i, batch])`,
 domain = the phase's logical count. For real dtypes the phase is `-1` if the
 diagonal is negative and `+1` otherwise, so a NaN diagonal yields `+1` because the
-baseline's `diagonal < 0` test is false. For complex dtypes it is `1` when the
-magnitude is zero, else `diagonal / |diagonal|`.
+baseline's `diagonal < 0` test is false. For the complex phase and diagonal
+edge rules, see [CUDA QR positive gauge](qr-positive-gauge.md).
 
 `qr_apply_phase` scales the trailing columns: for every `q` position,
 `index = q_start + q.column`, and if `index < phase.extent[0]` then
-`q *= phase[index, batch]`; for every `r` position, `index = r.row` and
-`r *= phase[index, batch]`, conjugated for C32/C64. Domain = the larger logical
+`q *= phase[index, batch]`; for off-diagonal `r` positions, `index = r.row` and
+`r *= phase[index, batch]`, conjugated for C32/C64. Diagonal positions are
+canonicalized directly from the original entry. Domain = the larger logical
 count of `q` and `r`, as the baseline covers both operands in one launch. The `q` side is guarded; the
 `r` side relies on `r.rows <= phase.extent[0]`, which the planner enforces so no
 entry can read past the phase array.

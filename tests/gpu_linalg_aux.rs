@@ -1231,8 +1231,8 @@ fn qr_positive_gauge_matches_tlinalg_edge_cases() {
     let phase_layout = Layout::compact(&[1]).unwrap();
     macro_rules! gauge {
         ($dtype:expr, $one:expr, $diag:expr, $two:expr, $scalar:ty) => {{
-            let q = guarded_operand(&session, &q_layout, &[$one]);
-            let r = guarded_operand(&session, &r_layout, &[$diag, $two]);
+            let q = guarded_operand::<$scalar>(&session, &q_layout, &[$one]);
+            let r = guarded_operand::<$scalar>(&session, &r_layout, &[$diag, $two]);
             let phase = qr_phase_buffer(&session, $dtype, &phase_layout, &r_layout, &r);
             let (q, r) = qr_apply_phase_bytes(
                 &session,

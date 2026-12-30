@@ -1430,12 +1430,18 @@ fn assert_applied64(
     actual: &[C64],
     expected: &[C64],
     phase: impl Fn(usize) -> Option<C64>,
+    diagonal: impl Fn(usize) -> bool,
     what: &str,
 ) {
     assert_eq!(actual.len(), expected.len(), "{what}: length");
     for (index, (got, want)) in actual.iter().zip(expected).enumerate() {
-        let bitwise = phase(index).is_none_or(exact64);
-        if bitwise {
+        // Device hypot can round differently from host hypot.
+        if diagonal(index) {
+            assert!(
+                close64(got.re, want.re, 8.0 * f64::EPSILON) && got.im.to_bits() == 0,
+                "{what}[{index}]: observed {got:?}, expected {want:?}"
+            );
+        } else if phase(index).is_none_or(exact64) {
             assert_eq!(
                 as_bytes(std::slice::from_ref(got)),
                 as_bytes(std::slice::from_ref(want)),
@@ -1454,12 +1460,18 @@ fn assert_applied32(
     actual: &[C32],
     expected: &[C32],
     phase: impl Fn(usize) -> Option<C32>,
+    diagonal: impl Fn(usize) -> bool,
     what: &str,
 ) {
     assert_eq!(actual.len(), expected.len(), "{what}: length");
     for (index, (got, want)) in actual.iter().zip(expected).enumerate() {
-        let bitwise = phase(index).is_none_or(exact32);
-        if bitwise {
+        // Device hypot can round differently from host hypot.
+        if diagonal(index) {
+            assert!(
+                close32(got.re, want.re, 8.0 * f32::EPSILON) && got.im.to_bits() == 0,
+                "{what}[{index}]: observed {got:?}, expected {want:?}"
+            );
+        } else if phase(index).is_none_or(exact32) {
             assert_eq!(
                 as_bytes(std::slice::from_ref(got)),
                 as_bytes(std::slice::from_ref(want)),
@@ -1833,6 +1845,7 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
             let index = 2 + column;
             (index < 3).then(|| phase_values[index + 3 * (flat / 20)])
         },
+        |_| false,
         "apply_phase c64 q",
     );
     let r_got = pick_untouched::<C64>(&r_bytes, &r_layout, "apply_phase c64 r");
@@ -1840,6 +1853,7 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
         &r_got,
         &r_expected,
         |flat| Some(phase_values[(flat % 3) + 3 * (flat / 12)]),
+        |flat| flat % 3 == (flat / 3) % 4,
         "apply_phase c64 r",
     );
 
@@ -1911,6 +1925,7 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
             let index = 1 + flat / 3;
             (index < 3).then(|| phase_values[index])
         },
+        |_| false,
         "apply_phase c32 q",
     );
     let r_got = pick_untouched::<C32>(&r_bytes, &r_layout, "apply_phase c32 r");
@@ -1918,6 +1933,7 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
         &r_got,
         &r_expected,
         |flat| Some(phase_values[flat % 3]),
+        |flat| flat % 3 == flat / 3,
         "apply_phase c32 r",
     );
 
@@ -2006,6 +2022,7 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
         &q_got,
         &q_expected,
         |flat| phase_values.get(4 + flat / 3).copied(),
+        |_| false,
         "apply_phase c64 signed zero q",
     );
     let r_got = pick_untouched::<C64>(&r_bytes, &r_layout, "apply_phase c64 signed zero r");
@@ -2013,6 +2030,7 @@ fn qr_apply_phase_scales_the_trailing_columns_and_the_rows_in_place() {
         &r_got,
         &r_expected,
         |flat| Some(phase_values[flat % 3]),
+        |flat| flat % 3 == flat / 3,
         "apply_phase c64 signed zero r",
     );
 }

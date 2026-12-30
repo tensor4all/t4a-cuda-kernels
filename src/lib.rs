@@ -22,6 +22,7 @@ use core::fmt;
 
 pub mod fusion;
 pub mod metal;
+pub mod small_qr;
 pub mod specialization;
 
 pub use fusion::{

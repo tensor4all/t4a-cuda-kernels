@@ -211,3 +211,8 @@ path = "examples/standalone_consumer.rs"
 name = "bench_tiled_transpose_70"
 path = "examples/bench_tiled_transpose_70.rs"
 required-features = ["gpu-tests"]
+
+[[test]]
+name = "gpu_small_qr"
+path = "tests/gpu_small_qr.rs"
+required-features = ["gpu-tests"]

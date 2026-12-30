@@ -657,11 +657,16 @@ every entry here honours the layout offset.
   the row extent.
 - `qr_phase`: `phase[i, ..] = positive_phase(R[i, i, ..])`. Real dtypes: `-1` for a
   negative diagonal and `+1` otherwise, so a NaN diagonal yields `+1` (the baseline's
-  `diagonal < 0` test is false). Complex dtypes: `1` for a zero magnitude, else
-  `diagonal / |diagonal|`. `phase.extent[0] <= min(rows, cols)`.
-- `qr_apply_phase`: in place; Q column `j` is multiplied by `phase[q_start + j]`
-  when that index is below `phase.extent[0]` (a complement column is untouched),
-  and R row `i` by `conj?(phase[i])`. The domain is the larger of the two logical
+  `diagonal < 0` test is false). Complex dtypes use the same sign on the real
+  axis, `1` for off-axis non-finite values, and `diagonal / hypot(re, im)`
+  otherwise. If the norm overflows, compute the phase using half-sized components.
+  `phase.extent[0] <= min(rows, cols)`.
+- `qr_apply_phase`: in-place positive-diagonal gauge using the phases from
+  `qr_phase`. Q column `j` is multiplied by `phase[q_start + j]` when that index
+  is below `phase.extent[0]` (a complement column is untouched). Off-diagonal R
+  entries in row `i` are multiplied by `conj?(phase[i])`. Each diagonal is set
+  directly to its magnitude (including `+0` and overflow to `+inf`), except
+  that off-axis non-finite complex diagonals are preserved. The domain is the larger of the two logical
   lengths, and `r.rows <= phase.extent[0]` is required so no read leaves the phase
   array.
 - `upper_trapezoidal_violation`: `i32` payload; `1` where `row > col` and the input

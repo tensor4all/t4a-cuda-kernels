@@ -2698,7 +2698,8 @@ pub fn plan_qr_phase<'a>(
     Ok(flat_launch(len)?.with_variant(&[phase, r], &[]))
 }
 
-/// Plan [`Entry::QrApplyPhase`]: scale Q's trailing columns and R's rows in place.
+/// Plan [`Entry::QrApplyPhase`]: scale Q's trailing columns and R's off-diagonal
+/// entries using the extracted phases, and canonicalize R's diagonal in place.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_qr_apply_phase<'a>(
     dtype: DType,

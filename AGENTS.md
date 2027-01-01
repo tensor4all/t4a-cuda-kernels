@@ -2,6 +2,16 @@
 
 Runtime-independent CUDA kernels for tensor4all and external CUDA consumers.
 
+Before acting, read the latest shared tensor4all agent rules, starting from:
+
+```bash
+gh api repos/tensor4all/tensor4all-agent-rules/contents/rules/index.md -H 'Accept: application/vnd.github.raw'
+```
+
+If the command fails, stop and say so. Use the sibling checkout
+`../tensor4all-agent-rules/rules/index.md` only for work without network access.
+Load only the rule files relevant to the task.
+
 ## Read first
 
 - [Migration design](docs/design/cubecl-kernel-port.md) — dependency boundary,
